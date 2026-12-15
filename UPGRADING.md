@@ -77,11 +77,12 @@ other connections; after `max_disconnect_receives` (default 100) such
 receives now fail. Check for the end event, or set
 `--max-disconnect-receives 0` to restore unbounded re-delivery.
 
-### PAGI Www 0.7: `run_until_end` on the connection object
+### Cancel an idle read on disconnect
 
-`$scope->{'pagi.connection'}` has `run_until_end($code)`: run work that should
-stop when the client leaves in it, and send the terminal event after it only
-if `$conn->is_connected`. See PAGI::Upgrading, "0.6 TO 0.7", in PAGI.
+On HTTP, SSE and WebSocket scopes, use
+`my $item = await $conn->cancel_on_end(sub { $feed->next_item })`
+with an operation you own. Check connection state before sending. Await
+the send and any required cleanup separately. See PAGI::Upgrading for WWW 0.7.
 
 ### PAGI Www 0.7: sends go out in the order they were called
 

@@ -12,6 +12,19 @@ subtest 'format_sse_event - data only' => sub {
     is($result, "data: hello\n\n", 'simple data event');
 };
 
+subtest 'empty fields still carry information' => sub {
+    for my $case (
+        [{data => ''}, "data: \n\n"],
+        [{data => '0'}, "data: 0\n\n"],
+        [{data => "a\n"}, "data: a\ndata: \n\n"],
+        [{data => 'reset', id => ''}, "data: reset\nid: \n\n"],
+        [{data => 'next'}, "data: next\n\n"],
+        [{event => 'progress', data => '', id => ''}, "event: progress\ndata: \nid: \n\n"],
+    ) {
+        is PAGI::Server::Connection::_format_sse_event($case->[0]), $case->[1];
+    }
+};
+
 subtest 'format_sse_event - with event name' => sub {
     my $result = PAGI::Server::Connection::_format_sse_event({
         event => 'update', data => 'hi',

@@ -1,11 +1,11 @@
 #!/usr/bin/env perl
 
-# PAGI::Spec::Www 0.7, run_until_end, over HTTP/1.1: each scope type's end
-# reaches a pending call. The contract itself is t/run-until-end-contract.t;
+# PAGI::Spec::Www 0.7, cancel_on_end, over HTTP/1.1: each scope type's end
+# reaches a pending call. The contract itself is t/cancel-on-end-contract.t;
 # this file checks only that the protocol delivers its end to the method:
 # the client leaving (http, sse, websocket), a WebSocket client's polite
-# Close, a client that stops reading while the work is parked in a held send,
-# and a server shutdown. The HTTP/2 twin is t/http2/61-run-until-end.t.
+# Close, a client that stops reading during a bare send,
+# and a server shutdown. The HTTP/2 twin is t/http2/61-cancel-on-end.t.
 
 use strict;
 use warnings;
@@ -36,11 +36,11 @@ my %REQUEST = (
 
 # Small watermarks so a body the client stops reading parks quickly.
 sub start_server {
-    my ($app) = @_;
+    my ($app, %options) = @_;
     my $server = PAGI::Server->new(
         app => $app, host => '127.0.0.1', port => 0, quiet => 1, access_log => undef,
         shutdown_timeout => 1, logger => sub { push @log, $_[0] },
-        write_high_watermark => 8192, write_low_watermark => 2048,
+        write_high_watermark => 8192, write_low_watermark => 2048, %options,
     );
     $loop->add($server);
     $server->listen->get;
@@ -71,7 +71,7 @@ sub connect_client {
     return $sock;
 }
 
-# Starts the scope, then runs $work in run_until_end and records what the
+# Starts the scope, then runs $work in cancel_on_end and records what the
 # first line after the await sees.
 sub app_running {
     my ($type, $obs, $work) = @_;
@@ -84,7 +84,7 @@ sub app_running {
         else  { await $send->({ type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] }) }
         $obs->{started} = 1;
         my $running;
-        my @r = await $conn->run_until_end(sub { $running = $work->($send) });
+        my @r = await $conn->cancel_on_end(sub { $running = $work->($send) });
         $obs->{seen} = { result => \@r, cancelled => $running->is_cancelled ? 1 : 0,
                          connected => $conn->is_connected, reason => $conn->disconnect_reason };
     };
@@ -122,30 +122,63 @@ subtest 'websocket: a polite Close from the client is a clean end the call sees'
     stop_server($server);
 };
 
-subtest 'http: the work is parked in a send held by backpressure when the client leaves' => sub {
-    my %obs = (sent => 0);
-    my $flood = sub {
-        my ($send) = @_;
-        # Stops when the test says so: a server that never cancels it must fail
-        # this subtest, not hang the file (once the server leaves the loop,
-        # these sends no longer wait).
-        return (async sub {
-            until ($obs{stop}) { $obs{sent}++; await $send->({ type => 'http.response.body', body => 'x' x 1024, more => 1 }) }
-        })->();
-    };
-    my $server = start_server(app_running('http', \%obs, $flood));
-    my $sock   = connect_client($server, $REQUEST{http});   # reads nothing
-    my ($last, $since) = (-1, time);
-    ok(pump_until(sub {
-        ($last, $since) = ($obs{sent}, time) if $obs{sent} != $last;
-        return $obs{sent} > 0 && time - $since > 0.5;
-    }, 15), 'the work is parked on a held send') or diag "sent=$obs{sent}";
+subtest 'a local WebSocket Close still waits for the peer' => sub {
+    my ($work, $wait);
+    my $server = start_server(async sub {
+        my ($scope, $receive, $send) = @_;
+        die "unsupported scope\n" unless $scope->{type} eq 'websocket';
+        await $receive->();
+        await $send->({type => 'websocket.accept'});
+        await $send->({type => 'websocket.close', code => 1000});
+        $wait = $scope->{'pagi.connection'}->cancel_on_end(sub { $work = waiting() });
+        await $wait;
+    });
+    my $sock = connect_client($server, $REQUEST{websocket});
+    ok pump_until(sub { $wait }), 'local Close sent';
+    ok $work && !$wait->is_ready, 'handshake still open';
+    syswrite $sock, Protocol::WebSocket::Frame->new(
+        type => 'close', buffer => pack('n', 1000), masked => 1)->to_bytes;
+    ok pump_until(sub { $wait->is_ready }), 'peer Close ends the wait';
+    ok $work->is_cancelled;
+    is [$wait->get], [];
     close $sock;
-    ok(pump_until(sub { $obs{seen} }), 'the call returned');
-    is($obs{seen}{result}, [], 'no value');
-    is($obs{seen}{cancelled}, 1, 'the work cancelled');
-    is($obs{seen}{connected}, 0, 'the scope has ended');
-    $obs{stop} = 1;
+    stop_server($server);
+};
+
+subtest 'SSE idle timeout cancels the pending read' => sub {
+    my %obs;
+    my $server = start_server(app_running('sse', \%obs, \&waiting), sse_idle_timeout => 1);
+    my $sock = connect_client($server, $REQUEST{sse});
+    ok pump_until(sub { $obs{seen} }, 5);
+    is $obs{seen}, { result => [], cancelled => 1, connected => 0, reason => 'idle_timeout' };
+    close $sock;
+    stop_server($server);
+};
+
+subtest 'http: a bare send under backpressure settles when the client leaves' => sub {
+    my ($sent, $last, $since) = (0, -1, time);
+    my ($stop, $done, $pending);
+    my $server = start_server(async sub {
+        my ($scope, $receive, $send) = @_;
+        die "unsupported scope\n" unless $scope->{type} eq 'http';
+        my $conn = $scope->{'pagi.connection'};
+        await $send->({type => 'http.response.start', status => 200, headers => []});
+        while (!$stop && $conn->is_connected) {
+            ++$sent;
+            $pending = $send->({type => 'http.response.body', body => 'x' x 1024, more => 1});
+            await $pending;
+        }
+        $done = 1;
+    });
+    my $sock = connect_client($server, $REQUEST{http});
+    ok pump_until(sub {
+        ($last, $since) = ($sent, time) if $sent != $last;
+        return $pending && !$pending->is_ready && time - $since > 0.5;
+    }, 15), 'a held send';
+    close $sock;
+    ok pump_until(sub { $done }), 'producer resumed after disconnect';
+    $stop = 1;
+    ok $pending->is_done, 'bare send settled successfully';
     stop_server($server);
 };
 

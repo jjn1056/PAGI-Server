@@ -20,6 +20,7 @@ plan skip_all => "Server integration tests not supported on Windows"
 # The $test_data variable is set per-subtest to control what data is sent
 my $test_data;
 my $test_comment;
+my $test_ids;
 
 my $app = async sub {
     my ($scope, $receive, $send) = @_;
@@ -41,6 +42,11 @@ my $app = async sub {
             headers => [],
         });
 
+        if ($test_ids) {
+            await $send->({ type => 'sse.send', data => '0', id => '4200' });
+            await $send->({ type => 'sse.send', data => "a\n" });
+            await $send->({ type => 'sse.send', event => 'progress', data => '', id => '' });
+        }
         if (defined $test_data) {
             await $send->({
                 type => 'sse.send',
@@ -143,6 +149,19 @@ sub extract_sse_body {
 }
 
 my $loop = IO::Async::Loop->new;
+
+subtest 'set, omit and clear the ID on an empty message' => sub {
+    $test_ids = 1;
+    my $server = PAGI::Server->new(app => $app, host => '127.0.0.1', port => 0,
+        quiet => 1, access_log => undef);
+    $loop->add($server);
+    $server->listen->get;
+    is extract_sse_body(sse_raw_get($loop, $server->port)->get),
+        "data: 0\nid: 4200\n\ndata: a\ndata: \n\nevent: progress\ndata: \nid: \n\n", 'exact dechunked stream';
+    $server->shutdown->get;
+    $loop->remove($server);
+    $test_ids = 0;
+};
 
 # Test 1: LF line endings in data (baseline - should already work)
 subtest 'Data with LF line endings produces correct wire format' => sub {

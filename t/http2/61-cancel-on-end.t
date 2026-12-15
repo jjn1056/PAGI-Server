@@ -17,11 +17,11 @@ BEGIN {
         or plan(skip_all => 'HTTP/2 not available (Net::HTTP2::nghttp2 0.014+ required)');
 }
 
-# PAGI::Spec::Www 0.7, run_until_end, over HTTP/2: the end of an http or an
+# PAGI::Spec::Www 0.7, cancel_on_end, over HTTP/2: the end of an http or an
 # sse scope reaches a pending call. The client resets its stream while the
 # work waits; the call resolves with no value, and the work is already
 # cancelled on the first line after the await. The contract itself is
-# t/run-until-end-contract.t; this file checks only that the protocol
+# t/cancel-on-end-contract.t; this file checks only that the protocol
 # delivers its end to the method.
 
 use PAGI::Server::Connection;
@@ -114,8 +114,18 @@ sub pump_until {
 for my $type ('http', 'sse') {
     subtest "$type: the client resets its stream while the work waits" => sub {
         my %obs;
+        my $sibling = Future->new;
         my $app = async sub {
             my ($scope, $receive, $send) = @_;
+            if (($scope->{path} // '') eq '/other') {
+                my $state = $scope->{'pagi.connection'};
+                $obs{other} = $state->cancel_on_end(sub { $sibling });
+                my $bytes = await $obs{other};
+                await $send->({type => 'http.response.start', status => 200, headers => []});
+                await $send->({type => 'http.response.body', body => $bytes, more => 0});
+                $obs{finished} = $bytes;
+                return;
+            }
             die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq $type;
             my $conn = $scope->{'pagi.connection'};
             await $send->($type eq 'sse'
@@ -123,7 +133,7 @@ for my $type ('http', 'sse') {
                 : { type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
             $obs{started} = 1;
             my $work;
-            my @r = await $conn->run_until_end(sub { $work = $loop->delay_future(after => 30) });
+            my @r = await $conn->cancel_on_end(sub { $work = $loop->delay_future(after => 30) });
             $obs{seen} = { result => \@r, cancelled => $work->is_cancelled ? 1 : 0,
                            connected => $conn->is_connected, reason => $conn->disconnect_reason };
         };
@@ -132,11 +142,18 @@ for my $type ('http', 'sse') {
         my ($client, $stream_id) = open_stream($client_sock,
             $type eq 'sse' ? (headers => [['accept', 'text/event-stream']]) : ());
         ok(pump_until(sub { $obs{started} }), 'the response started');
+        $client->submit_request(method => 'GET', path => '/other', scheme => 'https', authority => 'localhost');
+        $client_sock->syswrite($client->mem_send);
+        ok pump_until(sub { $obs{other} }), 'second stream is waiting';
         reset_stream($client, $client_sock, $stream_id);
 
         ok(pump_until(sub { $obs{seen} }), 'the call returned');
         is($obs{seen}, { result => [], cancelled => 1, connected => 0, reason => 'client_closed' },
             'no value; the work cancelled on the first line after await; the end reported');
+        ok !$obs{other}->is_ready && !$sibling->is_ready, 'sibling unaffected';
+        $sibling->done('ok') unless $sibling->is_ready;
+        ok pump_until(sub { $obs{finished} }), 'sibling completed';
+        is $obs{finished}, 'ok';
         stop_server($server);
     };
 }

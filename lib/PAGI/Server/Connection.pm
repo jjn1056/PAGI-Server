@@ -8532,11 +8532,12 @@ sub _format_sse_event {
     }
 
     my $data = $event->{data} // '';
-    for my $line (split /\r?\n|\r/, $data, -1) {
+    # An empty data field dispatches a message. split('', -1) gives no fields.
+    for my $line (length($data) ? split(/\r?\n|\r/, $data, -1) : '') {
         $sse_data .= "data: $line\n";
     }
 
-    if (defined $event->{id} && length $event->{id}) {
+    if (defined $event->{id}) {
         die "Invalid SSE id: contains newline\n"
             if $event->{id} =~ /[\r\n]/;
         $sse_data .= "id: $event->{id}\n";

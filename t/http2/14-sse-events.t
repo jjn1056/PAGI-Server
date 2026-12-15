@@ -160,6 +160,9 @@ subtest 'complete SSE session with named events, id, and comment' => sub {
             data  => "line1\nline2\nline3",
             id    => '3',
         });
+        await $send->({ type => 'sse.send', data => '0', id => '4200' });
+        await $send->({ type => 'sse.send', data => "a\n" });
+        await $send->({ type => 'sse.send', event => 'progress', data => '', id => '' });
         await $send->({ type => 'sse.close' });
         return;
     };
@@ -219,6 +222,12 @@ subtest 'complete SSE session with named events, id, and comment' => sub {
     like($response_body, qr/event: multi\n/, 'Multi-line event name');
     like($response_body, qr/data: line1\ndata: line2\ndata: line3\n/, 'Multi-line data split correctly');
     like($response_body, qr/id: 3\n/, 'ID field for event 3');
+
+    is $response_body,
+        "event: update\ndata: payload1\nid: 1\n\ndata: payload2\nretry: 5000\n\n"
+        . ":heartbeat\n\nevent: multi\ndata: line1\ndata: line2\ndata: line3\nid: 3\n\n"
+        . "data: 0\nid: 4200\n\ndata: a\ndata: \n\nevent: progress\ndata: \nid: \n\n",
+        'DATA frames preserve set, omitted and explicitly cleared IDs';
 
     # Verify NO chunked encoding bytes
     unlike($response_body, qr/^[0-9a-f]+\r\n/m, 'No chunked hex length prefixes');

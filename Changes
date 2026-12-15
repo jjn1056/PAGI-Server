@@ -1,5 +1,14 @@
 # Revision history for PAGI-Server
 
+Unreleased
+
+  - WWW 0.7 adds cancel_on_end on each connection. It returns the values
+    of one disposable wait and cancels a pending wait at scope end.
+    Await sends separately so middleware can finish after disconnect.
+
+  - SSE sends preserve an empty data line and an explicit empty id on
+    HTTP/1.1 and HTTP/2. An empty id clears the last event ID.
+
 0.003000 - 2026-10-08
 
   [Breaking -- see UPGRADING.md]
@@ -50,11 +59,6 @@
     application's send failed, not inside PAGI::Server::Connection.
 
   [New]
-  - run_until_end($code) on pagi.connection (PAGI::Spec::Www 0.7): runs the
-    work $code returns while the scope is open and cancels it if the scope
-    ends first; the work is cancelled before the call resolves, which it
-    does with no value, and a call holds nothing once it settles. The
-    application sends the ending after the call if is_connected.
   - body_min_rate (default 500 bytes/s) and body_rate_grace (default 20s):
     once a request has waited body_rate_grace seconds for its body, the
     client must keep up body_min_rate on average or get 408 and a closed
