@@ -251,4 +251,208 @@ subtest 'plain HTTP: an app that dies before http.response.start' => sub {
     is($r->{status}, 500, 'a 500');
 };
 
+note(Future->isa('Future::XS') ? 'XS' : 'PP');
+
+# nghttp2 may discard frames for a stream the client has already reset.
+# Inspect the nine-byte frame headers on the wire, before that filtering.
+sub response_frames {
+    my ($bytes, $sid) = @_;
+    my @frames;
+    while (length $bytes) {
+        die "Short frame header" if length($bytes) < 9;
+        my $len = unpack('N', "\0" . substr($bytes, 0, 3));
+        my ($type, $id) = unpack('x3 C x N', $bytes);
+        die "Short frame payload" if length($bytes) < 9 + $len;
+        push @frames, $type if ($id & 0x7fffffff) == $sid && ($type == 0 || $type == 1 || $type == 3);
+        substr($bytes, 0, 9 + $len, '');
+    }
+    return @frames;
+}
+
+# Stop inside the wrapper, so we can end the stream while dispatch is
+# still awaiting the application. Release the gate only after observing on_end.
+sub audit_case {
+    my ($submit, $phase, $end, $outcome) = @_;
+    my $gate = Future->new;
+    my ($cs, $entered, $app_future, $caught, $received, @log);
+    my ($ends, $count) = (0, 0);
+    my $original = \&PAGI::Server::_on_request_complete;
+    no warnings 'redefine';
+    local *PAGI::Server::_on_request_complete = sub { ++$count; goto &$original };
+
+    my $audit = async sub {
+        $entered = 1;
+        if ($outcome eq 'caught') {
+            eval { await $gate };
+            $caught = $@;
+            return;
+        }
+        await $gate;
+    };
+    my $handler = async sub {
+        my ($scope, $receive, $send) = @_;
+        $cs = $scope->{'pagi.connection'};
+        $cs->on_end(sub { ++$ends });
+        my $type = $scope->{type};
+        if ($phase eq 'receive') {
+            my $wrapped_receive = async sub {
+                my $event = await $receive->();
+                $received = $event->{type};
+                await $audit->();
+                return $event;
+            };
+            await $wrapped_receive->();
+        } else {
+            my $wrapped_send = async sub {
+                await $send->($_[0]);
+                await $audit->();
+            };
+            $received = (await $receive->())->{type} if $type eq 'websocket';
+            await $wrapped_send->(
+                $type eq 'websocket' ? { type => 'websocket.accept' } :
+                $type eq 'sse'       ? { type => 'sse.start' } :
+                    { type => 'http.response.start', status => 200, headers => [] });
+        }
+        return;
+    };
+
+    my ($sibling_gate, $sibling_cs);
+    my $sibling = async sub {
+        my ($scope, $receive, $send) = @_;
+        $sibling_cs = $scope->{'pagi.connection'};
+        await $sibling_gate;
+        await $send->({ type => 'http.response.start', status => 200, headers => [] });
+        await $send->({ type => 'http.response.body', body => 'ok', more => 0 });
+    };
+    my $app = sub {
+        return Future->done if $_[0]{type} eq 'lifespan';
+        return $sibling->(@_) if $sibling_gate;
+        return $app_future = $handler->(@_);
+    };
+    my ($conn, $io, $sock, $server) = create_h2_connection(
+        app => $app, logger => sub { push @log, $_[0] });
+    my (%status, %body, %closed);
+    my $client = create_client(
+        on_header          => sub { $status{$_[0]} = $_[2] if $_[1] eq ':status'; 0 },
+        on_data_chunk_recv => sub { $body{$_[0]} .= $_[1]; 0 },
+        on_stream_close    => sub { $closed{$_[0]} = $_[1]; 0 },
+    );
+    complete_h2_handshake($client, $sock);
+    my $sid = $submit->($client);
+    my $raw = '';
+    my $pump = sub {
+        my ($what, $ready) = @_;
+        for (1 .. 200) {
+            if (defined fileno $sock) {
+                my $out = $client->mem_send;
+                $sock->syswrite($out) if length $out;
+            }
+            $loop->loop_once(0.01);
+            if (defined fileno $sock) {
+                while ($sock->sysread(my $buf, 65536)) {
+                    $raw .= $buf;
+                    $client->mem_recv($buf);
+                }
+            }
+            return if $ready->();
+        }
+        die "Timed out waiting for $what\n";
+    };
+    # An empty write completes behind the server's queued frames.
+    my $drain = sub {
+        my $flushed = $io->write('');
+        $pump->('server writes', sub { $flushed->is_ready });
+        $flushed->get;
+    };
+    $pump->('audit', sub { $entered });
+
+    if ($phase eq 'receive' || $submit == $ws) {
+        my $expected = $submit == $ws ? 'websocket.connect' : $submit == $sse ? 'sse.request' : 'http.request';
+        is($received, $expected, 'received the opening event');
+    }
+    my $other;
+    if ($end eq 'reset' && $outcome eq 'fail') {
+        $sibling_gate = Future->new;
+        $other = $http->($client);
+        $pump->('second request', sub { $sibling_cs });
+    }
+    my ($reason_at_end, $detail_at_end);
+    if ($end ne 'live') {
+        if    ($end eq 'reset') { $client->submit_rst_stream($sid, 8) }
+        elsif ($end eq 'abort') { $cs->abort('quota') }
+        else                    { $sock->close }
+        $pump->('scope end', sub { $ends });
+        $reason_at_end = $cs->disconnect_reason;
+        $detail_at_end = $cs->disconnect_detail;
+        if ($end eq 'abort') {
+            is($reason_at_end, 'app_abort', 'abort recorded');
+            is($detail_at_end, 'quota', 'abort detail');
+        } else {
+            is($reason_at_end, 'client_closed', 'client disconnect recorded');
+        }
+        $drain->() if defined fileno $sock;
+        is($closed{$sid}, 8, 'abort sent CANCEL') if $end eq 'abort';
+        $raw = '';
+    }
+    ok(!$app_future->is_ready && !$gate->is_ready, 'audit and application still pending');
+    $outcome eq 'done' ? $gate->done : $gate->fail("late audit failed\n");
+    $pump->('dispatch', sub { $count && $ends });
+    is($count, 1, 'one request accounted for');
+    if ($other) {
+        ok($sibling_cs->is_connected, 'sibling still connected');
+        $sibling_gate->done;
+        $pump->('sibling completion', sub { exists $closed{$other} && $count >= 2 });
+        is($status{$other}, 200, 'sibling status');
+        is($body{$other}, 'ok', 'sibling body');
+        is($closed{$other}, 0, 'sibling closed cleanly');
+        is($count, 2, 'both requests counted once');
+    }
+    $drain->() if defined fileno $sock;
+    is($ends, 1, 'one terminal notification');
+    if ($end eq 'live') {
+        is($cs->disconnect_reason, 'server_error', 'application failure ended the stream');
+        is($closed{$sid}, 2, 'INTERNAL_ERROR reset');
+    } else {
+        is($cs->disconnect_reason, $reason_at_end, 'reason unchanged');
+        is($cs->disconnect_detail, $detail_at_end, 'detail unchanged');
+        if (defined fileno $sock) {
+            my @late_frames = response_frames($raw, $sid);
+            is(\@late_frames, [], 'no late HEADERS, DATA or RST_STREAM');
+        }
+    }
+
+    my $errors = errors_in(\@log);
+    is([grep { /returned without starting|incomplete response|without ending the scope cleanly/ } @$errors],
+        [], 'no missing or incomplete response error');
+    if ($outcome eq 'fail') {
+        ok($app_future->is_failed, 'outer application failed');
+        is(scalar $app_future->failure, "late audit failed\n", 'original error');
+        my @reports = grep { /late audit failed/ } @$errors;
+        is(scalar @reports, 1, 'one error-level report');
+        like($reports[0] // '', qr/HTTP\/2 stream $sid\).*late audit failed/, 'right stream');
+    } else {
+        is($caught, "late audit failed\n", 'wrapper handled the failure') if $outcome eq 'caught';
+        is($app_future->state, 'done', 'application returned normally');
+        is($errors, [], 'no application error');
+    }
+    $io->close_now;
+    $sock->close if defined fileno $sock;
+    $loop->remove($server);
+}
+
+for my $case ([HTTP => $http], [SSE => $sse], [WebSocket => $ws]) {
+    my ($label, $submit) = @$case;
+    for my $phase (qw(receive send)) {
+        subtest "$label $phase audit fails after reset" => sub {
+            audit_case($submit, $phase, 'reset', 'fail');
+        };
+    }
+}
+subtest 'HTTP send audit fails on a live stream' => sub { audit_case($http, 'send', 'live', 'fail') };
+subtest 'HTTP returns before start after reset' => sub { audit_case($http, 'receive', 'reset', 'done') };
+subtest 'HTTP returns after start after reset' => sub { audit_case($http, 'send', 'reset', 'done') };
+subtest 'wrapper handles audit failure after reset' => sub { audit_case($http, 'send', 'reset', 'caught') };
+subtest 'cleanup fails after abort' => sub { audit_case($http, 'send', 'abort', 'fail') };
+subtest 'cleanup fails after peer socket closes' => sub { audit_case($http, 'send', 'close', 'fail') };
+
 done_testing;

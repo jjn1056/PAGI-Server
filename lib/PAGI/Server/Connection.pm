@@ -1814,19 +1814,16 @@ sub _h2_dispatch_stream {
             if ($weak_self) {
                 my $cs = $stream_state->{connection_state};
 
-                # Client-already-gone carve-out: if the client reset this stream
-                # (or the whole connection tore down) while the app's Future was
-                # still pending, _h2_on_close already ran and drove $cs to an
-                # ABNORMAL terminal state. There is then nothing left to report:
-                # no synthesized 500, no incomplete-response RST, no warning
-                # about a stream the client no longer cares about.
+                # After an abnormal end, the missing or incomplete response
+                # needs no warning, 500 or reset. An exception from the app
+                # is still an error, even if the client has already gone.
                 #
                 # The test is "abnormal", not merely "terminal": a clean
                 # _mark_complete also leaves $cs disconnected, and it happens
                 # routinely BEFORE the app returns (the send closure flushes
                 # END_STREAM synchronously, so _h2_on_close -> _mark_complete
                 # normally runs inside the app's final await). Keying off
-                # is_connected would swallow every exception thrown after a
+                # is_connected would misclassify exceptions thrown after a
                 # fully-delivered response. An abnormal end has a
                 # disconnect_reason; a clean completion leaves it undef.
                 # Every stream (http, websocket, sse) attaches a connection_state
@@ -1861,7 +1858,12 @@ sub _h2_dispatch_stream {
                     $cs ? (defined($reason) && ($connection_ended || $reason ne 'server_error'))
                         : !$stream_alive;
 
-                unless ($scope_already_ended) {
+                if ($scope_already_ended) {
+                    $self->_log(error =>
+                        "PAGI application error after scope end (HTTP/2 stream $stream_id): $error"
+                    ) if $error;
+                }
+                else {
                     if (!$stream_state->{response_started}) {
                         # If the application failed, OR returned without starting a
                         # response, synthesize a 500 (only possible while no response

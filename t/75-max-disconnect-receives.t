@@ -356,15 +356,6 @@ my %APP_ERROR_H1 = (
     http      => 'PAGI application error (after response complete)',
 );
 
-# On HTTP/2 the exception reaches an application whose scope the peer already
-# reset, and the existing client-already-gone carve-out swallows it -- except
-# on a plain http stream, which logs it.
-my %APP_ERROR_H2 = (
-    websocket => undef,
-    sse       => undef,
-    http      => 'PAGI application error (after response complete) (HTTP/2 stream 1)',
-);
-
 # ============================================================
 # 1. The default cap stops a sloppy loop and un-starves the process
 # ============================================================
@@ -675,12 +666,15 @@ SKIP: {
                 "loop ran $DEFAULT_CAP capped answers plus its deliveries");
 
             my $message = cap_message($DEFAULT_CAP + 1, $DEFAULT_CAP);
+            # HTTP delivered its response before the cap. The peer reset
+            # the WebSocket and SSE streams while their apps were waiting.
+            my $when = $kind eq 'http' ? '(after response complete)' : 'after scope end';
             is([map { $_->{message} } grep { $_->{level} eq 'error' } @LOG],
                 [ "$kind scope on HTTP/2 stream $sid: $message",
-                  $APP_ERROR_H2{$kind} ? "$APP_ERROR_H2{$kind}: $message" : () ],
-                'the cap line, then whatever the app-exception path logs');
-            is(log_levels_since($mark), { error => 1 + ($APP_ERROR_H2{$kind} ? 1 : 0) },
-                'those error lines are everything the scope logged, at any level');
+                  "PAGI application error $when (HTTP/2 stream $sid): $message" ],
+                'the cap line, then the app exception the failed receive raised');
+            is(log_levels_since($mark), { error => 2 },
+                'those two error lines are everything the scope logged, at any level');
 
             $stream_io->close_now;
             shutdown_server($server);
