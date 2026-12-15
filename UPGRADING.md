@@ -79,8 +79,8 @@ receives now fail. Check for the end event, or set
 
 ### Wake an idle subscriber on disconnect
 
-For a subscription you own, use `my $hook = $conn->on_end(sub { $sub->stop })`.
-Call `$hook->remove` when retiring the subscription. The subscription
+For a subscription you own, use `my $registration = $conn->on_end(sub { $sub->stop })`.
+Call `$registration->remove` when retiring the subscription. The subscription
 decides how to wake its reader. Await cleanup and any outstanding sends.
 
 ### PAGI Www 0.7: sends go out in the order they were called
