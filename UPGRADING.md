@@ -77,12 +77,11 @@ other connections; after `max_disconnect_receives` (default 100) such
 receives now fail. Check for the end event, or set
 `--max-disconnect-receives 0` to restore unbounded re-delivery.
 
-### Cancel an idle read on disconnect
+### Wake an idle subscriber on disconnect
 
-On HTTP, SSE and WebSocket scopes, use
-`my $item = await $conn->cancel_on_end(sub { $feed->next_item })`
-with an operation you own. Check connection state before sending. Await
-the send and any required cleanup separately. See PAGI::Upgrading for WWW 0.7.
+For a subscription you own, use `my $hook = $conn->on_end(sub { $sub->stop })`.
+Call `$hook->remove` when retiring the subscription. The subscription
+decides how to wake its reader. Await cleanup and any outstanding sends.
 
 ### PAGI Www 0.7: sends go out in the order they were called
 

@@ -2,9 +2,8 @@
 
 Unreleased
 
-  - WWW 0.7 adds cancel_on_end on each connection. It returns the values
-    of one disposable wait and cancels a pending wait at scope end.
-    Await sends separately so middleware can finish after disconnect.
+  - WWW 0.7 on_end returns a removable registration. Cancelling an
+    end_future or disconnect_future releases its observer promptly.
 
   - SSE sends preserve an empty data line and an explicit empty id on
     HTTP/1.1 and HTTP/2. An empty id clears the last event ID.

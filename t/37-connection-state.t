@@ -702,12 +702,12 @@ subtest 'on_end callbacks are released after terminal delivery' => sub {
     my $cs = PAGI::Server::ConnectionState->new;
     $cs->on_end(sub { 1 });
     $cs->_mark_complete;
-    is(scalar @{$cs->{_end_callbacks}}, 0, 'on_end list emptied after clean terminal');
+    is(scalar keys %{$cs->{_end_callbacks}}, 0, 'on_end list emptied after clean terminal');
 
     my $cs2 = PAGI::Server::ConnectionState->new;
     $cs2->on_end(sub { 1 });
     $cs2->_mark_disconnected('client_closed');
-    is(scalar @{$cs2->{_end_callbacks}}, 0, 'on_end list emptied after abnormal terminal');
+    is(scalar keys %{$cs2->{_end_callbacks}}, 0, 'on_end list emptied after abnormal terminal');
 };
 
 subtest 'one on_end callback failure does not stop the others' => sub {
