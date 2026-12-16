@@ -128,7 +128,7 @@ subtest 'transport callback errors reach the server sink on both protocols' => s
     );
     for my $protocol (sort keys %handles) {
         @events = ();
-        $handles{$protocol}->_fire([sub { die "boom\n" }]);
+        $handles{$protocol}->_invoke(sub { die "boom\n" });
         is(\@events, [{
             level    => 'error',
             message  => 'transport callback error: boom',
@@ -147,7 +147,7 @@ subtest 'a transport handle outliving its connection still reports' => sub {
 
     my @warned;
     local $SIG{__WARN__} = sub { push @warned, $_[0] };
-    $transport->_fire([sub { die "boom\n" }]);
+    $transport->_invoke(sub { die "boom\n" });
 
     is(\@warned, ["transport callback error: boom\n"], 'falls back to STDERR');
 };

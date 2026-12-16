@@ -2,8 +2,11 @@
 
 Unreleased
 
-  - WWW 0.7 on_end returns a removable registration. Cancelling an
-    end_future or disconnect_future releases its observer promptly.
+  - WWW 0.7 on_disconnect, on_complete and on_end each return a
+    removable registration. Cancelling an end_future or disconnect_future
+    releases its observer promptly.
+  - Breaking change. on_high_water and on_drain return registrations.
+    Make separate calls on the transport instead of chaining them.
 
   - SSE sends preserve an empty data line and an explicit empty id on
     HTTP/1.1 and HTTP/2. An empty id clears the last event ID.

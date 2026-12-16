@@ -6,6 +6,7 @@ use warnings;
 our $VERSION = '0.003000';
 
 use Scalar::Util qw(weaken);
+use PAGI::Server::_Registration ();
 
 =head1 NAME
 
@@ -98,8 +99,8 @@ sub new {
         # Backpressure callbacks + hysteresis state. _above_high is true once
         # the buffer has crossed the high mark and not yet drained below the low
         # mark, so on_high_water is edge-triggered (fires once per cycle).
-        _high_water_callbacks => [],
-        _drain_callbacks      => [],
+        _high_water_callbacks => {},
+        _drain_callbacks      => {},
         _above_high           => 0,
     }, $class;
 
@@ -157,6 +158,23 @@ sub low_water_mark {
     return ref $low eq 'CODE' ? $low->() : $low;
 }
 
+=head2 Callback registrations
+
+C<on_high_water> and C<on_drain> each return a registration. Ignore
+both return values for a source that lasts for the whole stream. If you
+switch feeds, remove both callbacks before releasing the old feed.
+
+    my $high  = $transport->on_high_water(sub { $feed->pause });
+    my $drain = $transport->on_drain(sub { $feed->resume });
+
+    # Later, before switching feeds
+    $high->remove;
+    $drain->remove;
+
+C<remove> is synchronous and safe to repeat. It prevents future calls
+to this registration, even during delivery. It leaves a running callback
+alone and does not pause or resume the source.
+
 =head2 on_high_water
 
     $transport->on_high_water(sub { $source->pause });
@@ -165,26 +183,27 @@ Registers a callback invoked when L</buffered_amount> reaches or exceeds
 L</high_water_mark> (backpressure engaged). Edge-triggered: it fires once when
 it crosses up, and not again until it has drained below the low mark and
 crossed up again. If the buffer is already at or above the mark when
-the callback is registered, it is invoked immediately. Multiple callbacks may be
-registered; they are invoked in registration order with no arguments. Returns
-the handle for chaining.
+the callback is registered, it is invoked immediately. Callbacks run in
+registration order with no arguments. See L</Callback registrations>.
 
 =cut
 
 sub on_high_water {
     my ($self, $cb) = @_;
-    push @{$self->{_high_water_callbacks}}, $cb;
+    my $registration = PAGI::Server::_Registration->new(
+        $self->{_high_water_callbacks}, ++$self->{_serial}, $cb,
+    );
 
     if ($self->{_above_high}) {
         # Already in the high state: this late registrant fires now.
-        $self->_fire([$cb]);
+        $self->_invoke($cb);
     }
     else {
         # May already be above the mark but not yet detected (no send since).
         $self->_check_watermarks;
     }
 
-    return $self;
+    return $registration;
 }
 
 =head2 on_drain
@@ -195,16 +214,16 @@ Registers a callback invoked when L</buffered_amount> -- sends still waiting
 their turn included -- falls back below L</low_water_mark> after having reached
 the high mark (backpressure released). It is not invoked merely because it is
 below the low mark when registered -- only on an actual high-then-low
-transition. Multiple callbacks may
-be registered; they are invoked in registration order with no arguments. Returns
-the handle for chaining.
+transition. Callbacks run in registration order with no arguments.
+See L</Callback registrations>.
 
 =cut
 
 sub on_drain {
     my ($self, $cb) = @_;
-    push @{$self->{_drain_callbacks}}, $cb;
-    return $self;
+    return PAGI::Server::_Registration->new(
+        $self->{_drain_callbacks}, ++$self->{_serial}, $cb,
+    );
 }
 
 =head2 _check_watermarks
@@ -243,14 +262,21 @@ sub _check_watermarks {
     return;
 }
 
-# Invoke a list of callbacks in order, isolating exceptions.
+# Keep active listeners for later cycles. Look up each one at its turn
+# so removal during delivery takes effect immediately.
 sub _fire {
-    my ($self, $cbs) = @_;
-    for my $cb (@$cbs) {
-        next if eval { $cb->(); 1 };
-        chomp(my $error = $@);
-        $self->_log(error => "transport callback error: $error");
+    my ($self, $callbacks) = @_;
+    for my $id (sort { $a <=> $b } keys %$callbacks) {
+        my $cb = $callbacks->{$id} or next;
+        $self->_invoke($cb);
     }
+}
+
+sub _invoke {
+    my ($self, $cb) = @_;
+    return if eval { $cb->(); 1 };
+    chomp(my $error = $@);
+    $self->_log(error => "transport callback error: $error");
 }
 
 # Report through the log the server injected; a handle built without one

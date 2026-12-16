@@ -12,6 +12,7 @@
 use strict;
 use warnings;
 use Test2::V0;
+use Scalar::Util qw(weaken);
 use Future;
 
 require PAGI::Server::TransportState;
@@ -82,6 +83,63 @@ subtest 'graceful with no source at all' => sub {
 # =============================================================================
 # Backpressure callbacks (on_high_water / on_drain) - hysteresis
 # =============================================================================
+
+subtest 'a replacement feed takes over while the buffer is high' => sub {
+    my $t = mk_ts(high => 100, low => 20, buf => 150);
+    my @seen;
+    my $high = $t->on_high_water(sub { push @seen, 'pause A' });
+    my $drain = $t->on_drain(sub { push @seen, 'resume A' });
+    ok $high->can('remove'), 'on_high_water returns a registration';
+    ok $drain->can('remove'), 'on_drain returns a registration';
+    $high->remove;
+    $drain->remove;
+    $drain->remove;
+
+    $t->on_high_water(sub { push @seen, 'pause B' });
+    $t->on_drain(sub { push @seen, 'resume B' });
+    is \@seen, ['pause A', 'pause B'], 'replacement pauses immediately';
+    _drain();
+    $buf = 150;
+    $t->_check_watermarks;
+    _drain();
+    is \@seen, ['pause A', 'pause B', 'resume B', 'pause B', 'resume B'],
+        'only the active feed sees future transitions';
+};
+
+subtest 'a watermark listener can withdraw another before its turn' => sub {
+    my $t = mk_ts(high => 100, low => 20);
+    my (@seen, $high, $drain);
+    $t->on_high_water(sub { $high->remove });
+    $t->on_drain(sub { $drain->remove });
+    my $cb = sub { push @seen, 'active' };
+    $high = $t->on_high_water($cb);
+    $drain = $t->on_drain($cb);
+    $t->on_high_water($cb);
+    $t->on_drain($cb);
+    $buf = 150;
+    $t->_check_watermarks;
+    _drain();
+    is \@seen, [qw(active active)], 'removal selects a registration, even when the coderef is reused';
+};
+
+subtest 'retiring watermarks releases captures without retaining the transport' => sub {
+    my $t = mk_ts();
+    my ($weak_source, $weak_transport, @registrations);
+    {
+        my $source = {};
+        weaken($weak_source = $source);
+        push @registrations, $t->on_high_water(sub { $source->{pause}++ }),
+                             $t->on_drain(sub { $source->{resume}++ });
+    }
+    ok defined($weak_source), 'callbacks hold the source';
+    $_->remove for @registrations;
+    ok !defined($weak_source), 'removed callbacks release the source immediately';
+    my $active = $t->on_drain(sub {});
+    weaken($weak_transport = $t);
+    undef $t;
+    ok !defined($weak_transport), 'a live registration does not keep the transport alive';
+    $active->remove;
+};
 
 subtest 'on_high_water fires once on crossing; on_drain after high->low' => sub {
     my $t = mk_ts(high => 100, low => 20, buf => 0);

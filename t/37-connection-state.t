@@ -15,7 +15,7 @@ use strict;
 use warnings;
 use Test2::V0;
 use Future;
-use Scalar::Util qw(refaddr);
+use Scalar::Util qw(refaddr weaken);
 
 require PAGI::Server::ConnectionState;
 require PAGI::Server::Connection;
@@ -483,12 +483,18 @@ subtest 'disconnect_detail is recorded and delivered as the second callback argu
 
 subtest 'callbacks are released after terminal delivery' => sub {
     my $cs = PAGI::Server::ConnectionState->new;
-    my $cb = sub { 1 };
-    $cs->on_disconnect($cb);
-    $cs->on_complete($cb);
+    my ($active, $unused);
+    {
+        my ($a, $b) = ({}, {});
+        weaken($active = $a);
+        weaken($unused = $b);
+        $cs->on_complete(sub { ++$a->{calls} });
+        $cs->on_disconnect(sub { ++$b->{calls} });
+    }
+    ok(defined($active) && defined($unused), 'both callbacks hold their captures');
     $cs->_mark_complete;
-    is(scalar @{$cs->{_callbacks}}, 0, 'on_disconnect list emptied');
-    is(scalar @{$cs->{_complete_callbacks}}, 0, 'on_complete list emptied');
+    ok(!defined $active, 'on_complete callback released after delivery');
+    ok(!defined $unused, 'on_disconnect callback released after clean end');
 };
 
 subtest 'abort calls the teardown hook once, marks app_abort with detail, and is idempotent' => sub {
@@ -702,12 +708,12 @@ subtest 'on_end callbacks are released after terminal delivery' => sub {
     my $cs = PAGI::Server::ConnectionState->new;
     $cs->on_end(sub { 1 });
     $cs->_mark_complete;
-    is(scalar keys %{$cs->{_end_callbacks}}, 0, 'on_end list emptied after clean terminal');
+    is(scalar keys %{$cs->{on_end}}, 0, 'on_end list emptied after clean terminal');
 
     my $cs2 = PAGI::Server::ConnectionState->new;
     $cs2->on_end(sub { 1 });
     $cs2->_mark_disconnected('client_closed');
-    is(scalar keys %{$cs2->{_end_callbacks}}, 0, 'on_end list emptied after abnormal terminal');
+    is(scalar keys %{$cs2->{on_end}}, 0, 'on_end list emptied after abnormal terminal');
 };
 
 subtest 'one on_end callback failure does not stop the others' => sub {

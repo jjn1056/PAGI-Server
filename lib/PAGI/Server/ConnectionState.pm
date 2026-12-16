@@ -6,6 +6,7 @@ use warnings;
 our $VERSION = '0.003000';
 
 use Scalar::Util qw(weaken);
+use PAGI::Server::_Registration ();
 
 =encoding utf8
 
@@ -94,13 +95,9 @@ sub new {
         # Response progress (HTTP): set when http.response.start is emitted.
         _response_started => 0,
 
-        # Callbacks registered via on_disconnect()
-        _callbacks => [],
-
-        # Callbacks registered via on_complete()
-        _complete_callbacks => [],
-
-        _end_callbacks => {},
+        on_disconnect => {},
+        on_complete   => {},
+        on_end        => {},
     }, $class;
 
     # Weaken to avoid circular reference: Connection -> ConnectionState -> Connection
@@ -413,6 +410,20 @@ sub _notify_observers {
     }
 }
 
+=head2 Callback registrations
+
+You can ignore the return value of C<on_disconnect>, C<on_complete> and
+C<on_end>. Save it if you might stop listening before the scope ends.
+
+    my $registration = $conn->on_disconnect(sub { record_interrupted_upload() });
+
+    # Once the upload finishes, a later disconnect concerns the response.
+    $registration->remove;
+
+C<remove> withdraws just this registration, even if delivery is queued.
+It is synchronous and safe to repeat. After the scope ends, a matching
+callback runs immediately and any new registration is inert.
+
 =head2 on_disconnect
 
     $conn->on_disconnect(sub {
@@ -442,22 +453,7 @@ being invoked
 
 =cut
 
-sub on_disconnect {
-    my ($self, $cb) = @_;
-
-    # Still in flight: register for later.
-    if ($self->{_connected}) {
-        push @{$self->{_callbacks}}, $cb;
-        return;
-    }
-
-    # Terminal: only fire if the request ended abnormally, not on clean
-    # completion (on_disconnect means "something went wrong").
-    return if $self->{_completed};
-
-    eval { $cb->($self->{_reason}, $self->{_detail}) };
-    $self->_log(error => "on_disconnect callback error: $@") if $@;
-}
+sub on_disconnect { $_[0]->_register(on_disconnect => $_[1]) }
 
 =head2 on_complete
 
@@ -467,8 +463,7 @@ sub on_disconnect {
 
 Registers a callback invoked B<only when the request completes successfully>
 (the response was fully delivered without the client disconnecting). It is the
-counterpart to L</on_disconnect>: exactly one of the two fires for a given
-request.
+counterpart to L</on_disconnect>. The two outcomes are mutually exclusive.
 
 =over 4
 
@@ -488,30 +483,9 @@ invoked
 
 =cut
 
-sub on_complete {
-    my ($self, $cb) = @_;
-
-    # Still in flight: register for later.
-    if ($self->{_connected}) {
-        push @{$self->{_complete_callbacks}}, $cb;
-        return;
-    }
-
-    # Terminal: only fire on clean completion, not on abnormal disconnect.
-    return unless $self->{_completed};
-
-    eval { $cb->() };
-    $self->_log(error => "on_complete callback error: $@") if $@;
-}
+sub on_complete { $_[0]->_register(on_complete => $_[1]) }
 
 =head2 on_end
-
-    my $registration = $conn->on_end(sub { $subscription->stop });
-    $registration->remove;   # when retiring this subscription early
-
-Ignoring the handle keeps the callback active. Repeated C<remove> calls
-are safe. Removal releases the callback if it has not begun, including
-during deferred delivery. Late registrations run immediately.
 
     $conn->on_end(sub {
         my ($reason, $detail) = @_;
@@ -545,40 +519,37 @@ invoked
 
 =cut
 
-sub on_end {
-    my ($self, $cb) = @_;
-    my $handle = bless {}, __PACKAGE__ . '::_Registration';
+sub on_end { $_[0]->_register(on_end => $_[1]) }
+
+sub _outcome { $_[0]{_completed} ? 'on_complete' : 'on_disconnect' }
+
+sub _register {
+    my ($self, $event, $cb) = @_;
     if ($self->{_connected}) {
-        my $id = $handle->{id} = ++$self->{_serial};
-        $self->{_end_callbacks}{$id} = $cb;
-        weaken($handle->{callbacks} = $self->{_end_callbacks});
-    } else {
-        $self->_fire_end($cb);
+        return PAGI::Server::_Registration->new($self->{$event}, ++$self->{_serial}, $cb);
     }
-    return $handle;
+
+    $self->_invoke($event, $cb) if $event eq 'on_end' || $event eq $self->_outcome;
+    return PAGI::Server::_Registration->new;
 }
 
-sub PAGI::Server::ConnectionState::_Registration::remove {
+sub _notify_callbacks {
     my ($self) = @_;
-    my $callbacks = delete $self->{callbacks} or return;
-    delete $callbacks->{$self->{id}};
-    return;
-}
-
-sub _notify_end {
-    my ($self) = @_;
-    my $callbacks = $self->{_end_callbacks};
-    for my $id (sort { $a <=> $b } keys %$callbacks) {
-        # An earlier callback may have retired this registration.
-        my $cb = delete $callbacks->{$id} or next;
-        $self->_fire_end($cb);
+    for my $event ($self->_outcome, 'on_end') {
+        my $callbacks = $self->{$event};
+        for my $id (sort { $a <=> $b } keys %$callbacks) {
+            # A previous callback may have removed this one.
+            my $cb = delete $callbacks->{$id} or next;
+            $self->_invoke($event, $cb);
+        }
     }
+    delete @$self{qw(on_complete on_disconnect on_end)};
 }
 
-sub _fire_end {
-    my ($self, $cb) = @_;
-    eval { $cb->($self->{_reason}, $self->{_detail}); 1 }
-        or $self->_log(error => "on_end callback error: $@");
+sub _invoke {
+    my ($self, $event, $cb) = @_;
+    my @args = $event eq 'on_complete' ? () : @{$self}{qw(_reason _detail)};
+    eval { $cb->(@args); 1 } or $self->_log(error => "$event callback error: $@");
 }
 
 =head2 _mark_disconnected
@@ -631,9 +602,9 @@ sub _mark_disconnected {
 
     # No abnormal-end observers: release unused hooks without scheduling an
     # empty delivery. Late observers read the terminal facts above.
-    unless (@{$self->{_callbacks}} || %{$self->{_end_callbacks}}
+    unless (%{$self->{on_disconnect}} || %{$self->{on_end}}
             || $self->{disconnect_future} || $self->{end_future}) {
-        $self->{_complete_callbacks} = [];
+        delete $self->{on_complete};
         $self->{_on_abort} = undef;
         return;
     }
@@ -647,18 +618,8 @@ sub _mark_disconnected {
         $self->_notify_observers('disconnect_future');
         $self->_notify_observers('end_future');
 
-        # Invoke on_disconnect callbacks with (reason, detail).
-        for my $cb (@{$self->{_callbacks}}) {
-            eval { $cb->($self->{_reason}, $self->{_detail}) };
-            $self->_log(error => "on_disconnect callback error: $@") if $@;
-        }
-
-        $self->_notify_end;
-
-        # Release all families.
-        $self->{_callbacks}          = [];
-        $self->{_complete_callbacks} = [];
-        $self->{_on_abort}           = undef;
+        $self->_notify_callbacks;
+        $self->{_on_abort} = undef;
     }, $sync);
 }
 
@@ -705,9 +666,9 @@ sub _mark_complete {
 
     # No completion observers: release unused hooks without scheduling an
     # empty delivery. Late observers read the terminal facts above.
-    unless (@{$self->{_complete_callbacks}} || %{$self->{_end_callbacks}}
+    unless (%{$self->{on_complete}} || %{$self->{on_end}}
             || $self->{end_future}) {
-        $self->{_callbacks} = [];
+        delete $self->{on_disconnect};
         $self->{_on_abort}  = undef;
         return;
     }
@@ -717,19 +678,9 @@ sub _mark_complete {
     $self->{_notifications_pending} = 1;
     $self->_deliver_terminal(sub {
         delete $self->{_notifications_pending};
-        # Invoke completion callbacks (no reason argument).
-        for my $cb (@{$self->{_complete_callbacks}}) {
-            eval { $cb->() };
-            $self->_log(error => "on_complete callback error: $@") if $@;
-        }
-
-        $self->_notify_end;
+        $self->_notify_callbacks;
         $self->_notify_observers('end_future');
-
-        # Clear all lists to release references.
-        $self->{_complete_callbacks} = [];
-        $self->{_callbacks}          = [];
-        $self->{_on_abort}           = undef;
+        $self->{_on_abort} = undef;
     });
 }
 

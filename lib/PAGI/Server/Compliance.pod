@@ -75,9 +75,10 @@ spec behaviour). The full recursive suite (C<prove -lr t/>) is 155 files and
 PAGI::Server implements HTTP/WebSocket/SSE sub-specification B<0.7> of
 L<PAGI::Spec::Www>; every http, websocket and sse scope reports
 C<< $scope->{pagi}{spec_version} >> as C<'0.7'>. That includes
-removable C<on_end> callbacks on the connection object and "Sends Are Sequential". An application may issue a send before an earlier one has
-resolved, and the server processes a scope's sends in the order they were
-called, over HTTP/1.1 and HTTP/2. It implements core PAGI specification
+removable C<on_disconnect>, C<on_complete> and C<on_end> callbacks on the
+connection object and "Sends Are Sequential". An application may issue a
+send before an earlier one has resolved. The server processes a scope's
+sends in the order they were called over HTTP/1.1 and HTTP/2. It implements core PAGI specification
 B<0.6> (L<PAGI::Spec>), reported as C<< $scope->{pagi}{version} >>
 C<'0.6'>: a send made after the connection has closed, or on a WebSocket
 once the server has sent a Close of its own, does no work and resolves on a
@@ -538,7 +539,8 @@ pool regardless of size.
 PAGI exposes outbound flow-control introspection to applications through the
 C<pagi.transport> scope key (see L<PAGI::Spec::Www/"Transport Flow Control">):
 C<buffered_amount>, the high/low watermarks, and the
-C<on_high_water>/C<on_drain> backpressure callbacks. Over HTTP/2 the handle
+C<on_high_water>/C<on_drain> backpressure callbacks. Each callback method
+returns its own removable registration. Over HTTP/2 the handle
 measures the B<per-stream> send backlog, so each multiplexed stream is bounded
 independently.
 

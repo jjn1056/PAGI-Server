@@ -77,6 +77,23 @@ other connections; after `max_disconnect_receives` (default 100) such
 receives now fail. Check for the end event, or set
 `--max-disconnect-receives 0` to restore unbounded re-delivery.
 
+### Removable callbacks
+
+`on_disconnect`, `on_complete` and `on_end` each return a registration.
+If you ignore the result, your code can stay as it is.
+
+**Breaking change for transport chaining.** `on_high_water` and `on_drain`
+also return registrations. Split a chain like
+`$transport->on_high_water($pause)->on_drain($resume)` into two calls.
+
+```perl
+my $high  = $transport->on_high_water($pause);
+my $drain = $transport->on_drain($resume);
+```
+
+If the source changes before the stream ends, call `$high->remove` and
+`$drain->remove` before registering the replacement.
+
 ### Wake an idle subscriber on disconnect
 
 For a subscription you own, use `my $registration = $conn->on_end(sub { $sub->stop })`.
