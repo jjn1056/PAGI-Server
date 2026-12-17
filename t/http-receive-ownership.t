@@ -60,9 +60,12 @@ subtest 'a retained receive belongs to the completed keep-alive request' => sub 
     # The connection now carries a different request.
     $conn->{h1_seq} = 'initial';
     $conn->{current_connection_state} = PAGI::Server::ConnectionState->new(connection => $conn);
+    my $message = { type => 'websocket.receive', text => 'hello' };
+    push @{$conn->{receive_queue}}, $message;
     my $later = $receive->();
     ok($later->is_done, 'the old receive did not park on the new request');
     is($later->get, { type => 'http.disconnect' }, 'the old scope ended') if $later->is_done;
+    is($conn->{receive_queue}, [$message], 'the next scope keeps its pending event');
     ok($conn->{current_connection_state}->is_connected, 'the next request is still live');
 };
 

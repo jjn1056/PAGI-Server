@@ -1172,6 +1172,46 @@ for my $version (1, 2) {
         skip_all 'HTTP/2 not available' if $version == 2 && !$have_h2;
         my $run = $version == 2 ? \&h2_run : \&h1_run;
 
+        subtest 'trailers queued behind a failed file' => sub {
+            my %watch;
+            my $file = Future->new;
+            no warnings 'redefine';
+            local *PAGI::Server::AsyncFile::read_file_chunked = sub { $file };
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                my $state = $scope->{'pagi.connection'};
+                await $receive->();
+                await $send->({ type => 'http.response.start', status => 200,
+                    headers => [], trailers => 1 });
+                my $body = $send->({ type => 'http.response.body', file => __FILE__ });
+                my $trailers = $send->({ type => 'http.response.trailers',
+                    headers => [['x-result', 'stale']] });
+                my $read = $receive->();
+                $file->fail("file read failed\n");
+                ok($body->is_failed, 'file send failed');
+                ok($trailers->is_failed, 'dependent trailers failed with the body');
+                ok(!$read->is_ready && $state->is_connected, 'recovery is still possible');
+                if ($trailers->is_failed) {
+                    await $send->({ type => 'http.response.body', body => 'fallback' });
+                    await $send->({ type => 'http.response.trailers',
+                        headers => [['x-result', 'recovered']] });
+                    is(await $read, { type => 'http.disconnect' }, 'replacement ended the scope');
+                    ok($state->response_complete, 'replacement succeeded');
+                }
+                $watch{returned} = 1;
+            };
+            my (undef, undef, $wire, $headers) = $run->('http', undef, app => $app,
+                watch => \%watch, settled => sub { $watch{returned} },
+                server_opts => { sync_file_threshold => 0 });
+            like($wire, qr/fallback/, 'received the replacement body');
+            if ($version == 1) {
+                unlike($wire, qr/stale/, 'no premature trailers');
+                like($wire, qr/x-result:\s*recovered/i, 'fresh trailers');
+            } else {
+                is($headers->{'x-result'}, 'recovered', 'fresh trailers');
+            }
+        };
+
         for my $case (qw(file parked_file trailers chunks)) {
             subtest $case => sub {
                 my ($first_gate, $last_gate) = (Future->new, Future->new);

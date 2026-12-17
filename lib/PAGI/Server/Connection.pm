@@ -2674,7 +2674,11 @@ sub _h2_create_send {
         # A native submit failure restores the previous sequence, just
         # as a failed file send does. Empty trailers still end the response.
         elsif ($type eq 'http.response.trailers') {
-            # trailers were declared and must still terminate the response.
+            # If a file or filehandle failed while these trailers waited,
+            # its data provider will never deliver the EOF we would await.
+            die "cannot send http.response.trailers after a failed body send\n"
+                unless $seq eq 'complete';
+
             my $trailer_headers = [
                 map { [_validate_header_name($_->[0]), _validate_header_value($_->[1])] }
                     @{ $event->{headers} // [] }
@@ -6429,23 +6433,12 @@ async sub _receive_http_body {
     # for it, so the cap does not count it.
     my $parked = 0;
 
-    if ($weak_self->{closed}) {
-        return await $disconnect->($parked);
-    }
+    # A retained receive can outlive the request. Once its response has
+    # ended, the connection's queue may already belong to a new scope.
+    return await $disconnect->($parked) if $weak_self->{closed} || $scope_ended->();
 
-    # Check queue first - events from disconnect handler
     if (@{$weak_self->{receive_queue}}) {
         return shift @{$weak_self->{receive_queue}};
-    }
-
-    # http.disconnect is the answer to a receive after a completed
-    # response (Www.pod "Disconnected Client"), so resolve now rather
-    # than park until the transport happens to close -- on a keep-alive
-    # connection that could be the next request's lifetime away. Asked
-    # ahead of the request body, read or not: the scope ended at the
-    # terminal response event.
-    if ($scope_ended->()) {
-        return await $disconnect->($parked);
     }
 
     # If body is already complete, wait for disconnect
@@ -6526,8 +6519,7 @@ async sub _receive_http_body {
             return shift @{$weak_self->{receive_queue}};
         }
 
-        # The scope ended under this call. Same rule, same order, as
-        # the head of this closure.
+        # A completed response also wakes an outstanding body read.
         return await $disconnect->($parked) if $scope_ended->();
     }
 
@@ -6888,11 +6880,10 @@ async sub _send_http_event {
     # A response with no body accepts and discards trailers after advancing
     # the machine.
     elsif ($type eq 'http.response.trailers' && !$state->{no_body}) {
-        # No "return unless $state->{expects_trailers}" guard here: advance_http
-        # (called unconditionally above, line ~2886) already dies for
-        # undeclared trailers -- "cannot send http.response.trailers:
-        # trailers were not declared or body is not complete" -- before
-        # execution ever reaches this branch, so the guard was dead code.
+        # Trailers reserve the last slot. A failed file or filehandle
+        # rolls back that reservation while the trailers wait their turn.
+        die "cannot send http.response.trailers after a failed body send\n"
+            unless $state->{seq} eq 'complete';
 
         unless ($state->{chunked}) {
             # Trailers ride chunked framing only (RFC 7230); a
