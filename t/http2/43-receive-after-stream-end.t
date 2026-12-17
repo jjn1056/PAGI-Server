@@ -301,8 +301,8 @@ for my $kind (@KINDS) {
 # HTTP has delivered the prefix by then. SSE still holds it for a single
 # sse.request, which it may deliver only if the client finishes the body.
 for my $kind (qw(http sse)) {
-    # CANCEL (8) exercises both reader timings. NO_ERROR (0) gives an
-    # unfinished response a distinct reason, which must survive removal.
+    # A peer reset interrupts an unfinished response even with NO_ERROR (0).
+    # The reason must survive removal of the stream entry.
     for my $case (['same turn', 8], ['already pending', 8], ['same turn', 0]) {
         my ($second, $code) = @$case;
         subtest "h2 $kind: reset ($code) during POST, second receive $second" => sub {
@@ -383,7 +383,7 @@ for my $kind (qw(http sse)) {
             ok(!exists $conn->{h2_streams}{$sid}, 'stream removed before the late receive');
             $removed->done;
             exchange_frames($client, $sock, 60, sub { @events == 3 });
-            is($reason, $code == 8 ? 'client_closed' : 'server_error', 'scope records the reset');
+            is($reason, 'client_closed', 'scope records the reset');
             my $expected = $kind eq 'sse'
                 ? { type => 'sse.disconnect', reason => $reason }
                 : { type => 'http.disconnect' };

@@ -396,4 +396,59 @@ subtest 'connection-level teardown: sse and websocket events agree with their ob
     eval { $loop->remove($server) };
 };
 
+# NO_ERROR is also a valid peer reset. Neither reset code lets a send
+# awakened by teardown append data, even while the stream entry survives.
+for my $more (0, 1) {
+    for my $code (0, 8) {
+        subtest "peer reset $code during a blocked send with more=$more" => sub {
+            my ($state, $blocked, $returned, $sibling, %status, @log);
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                if ($scope->{path} eq '/other') {
+                    await $send->({ type => 'http.response.start', status => 204, headers => [] });
+                    await $send->({ type => 'http.response.body', body => '' });
+                    return;
+                }
+                $state = $scope->{'pagi.connection'};
+                await $send->({ type => 'http.response.start', status => 200, headers => [] });
+                await $send->({ type => 'http.response.body', body => ('a' x 131072), more => 1 });
+                $blocked = $send->({ type => 'http.response.body', body => 'last', more => $more });
+                await $blocked;
+                $returned = 1;
+            };
+            my $server = create_test_server(app => $app,
+                log_level => 'warn', logger => sub { push @log, $_[0]{message} });
+            my ($conn, $stream, $sock) = create_h2_connection(app => $app, server => $server);
+            my $client = create_client(on_header => sub {
+                my ($id, $name, $value) = @_;
+                $status{$id} = $value if $name eq ':status';
+                return 0;
+            });
+            complete_h2_handshake($client, $sock);
+            my %get = (method => 'GET', scheme => 'https', authority => 'localhost');
+            my $id = $client->submit_request(%get, path => '/stream');
+            $sock->syswrite($client->mem_send);
+            ok(pump_until(sub { $blocked && !$blocked->is_ready }, 3), 'send waits for window');
+            my $entry = $conn->{h2_streams}{$id};
+            my $bytes = $entry->{send_queue_bytes};
+            $client->submit_rst_stream($id, $code);
+            $sibling = $client->submit_request(%get, path => '/other');
+            $sock->syswrite($client->mem_send);
+            ok(pump_until(sub { $returned }, 3), 'WWW 0.7 releases the blocked send');
+            is($state->disconnect_reason, 'client_closed', 'the peer ended this stream');
+            ok(!$state->response_complete, 'the response did not finish');
+            is($entry->{send_queue_bytes}, $bytes, 'no bytes enqueued after reset');
+            ok(pump_until(sub {
+                my $buf;
+                $client->mem_recv($buf) if $sock->sysread($buf, 65536);
+                return $status{$sibling};
+            }, 3), 'the sibling stream received headers');
+            is($status{$sibling}, 204, 'the sibling response succeeded');
+            is([grep { /incomplete|without completing/ } @log], [], 'no incomplete response warning');
+            $server->shutdown->get;
+            $loop->remove($server);
+        };
+    }
+}
+
 done_testing;

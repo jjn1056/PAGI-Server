@@ -422,6 +422,7 @@ sub describe {
 
 sub h1_request {
     my ($case) = @_;
+    return "GET / HTTP/1.1\r\nHost: x\r\n\r\n" if $case eq 'http';
     return "GET /socket HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
          . "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
          . MIME::Base64::encode_base64('0123456789abcdef', '') . "\r\n\r\n"
@@ -508,6 +509,8 @@ sub h1_run {
 
 sub h2_submit {
     my ($client, $case) = @_;
+    return $client->submit_request(method => 'GET', path => '/', scheme => 'http',
+        authority => 'localhost') if $case eq 'http';
     return $client->submit_request(
         method => 'CONNECT', path => '/socket', scheme => 'https',
         authority => 'localhost',
@@ -558,6 +561,7 @@ sub h2_run {
     my $conn = PAGI::Server::Connection->new(
         stream => $stream, app => $app, protocol => $protocol, server => $server,
         max_disconnect_receives => $server->{max_disconnect_receives},
+        %{ $opt{server_opts} // {} },
         h2_protocol => $server->{http2_protocol}, alpn_protocol => 'h2',
     );
     $server->add_child($stream);
@@ -1160,5 +1164,81 @@ subtest 'h2: a client that drops mid-stream still delivers sse.disconnect' => su
         'and agrees with the event on the reason');
     ok(!$ALARM_FIRED, 'no pump needed its alarm');
 };
+
+# The send sequence reserves the final position as soon as the app calls
+# send. A receive must still wait for the send occupying that position.
+for my $version (1, 2) {
+    subtest "HTTP/$version: queued output does not end a request" => sub {
+        skip_all 'HTTP/2 not available' if $version == 2 && !$have_h2;
+        my $run = $version == 2 ? \&h2_run : \&h1_run;
+
+        for my $case (qw(file parked_file trailers chunks)) {
+            subtest $case => sub {
+                my ($first_gate, $last_gate) = (Future->new, Future->new);
+                my @drains = ($first_gate, $last_gate);
+                my %watch;
+                my $completions = 0;
+                # Control the two suspension points without depending on
+                # disk speed, TCP buffer sizes or the order of loop turns.
+                no warnings 'redefine';
+                local *PAGI::Server::AsyncFile::read_file_chunked = async sub {
+                    my (undef, undef, undef, $emit) = @_;
+                    await $first_gate;
+                    my $write = $emit->('x');
+                    await $write if $write;
+                    return 1;
+                };
+                local *PAGI::Server::Connection::_wait_for_drain = sub { shift @drains };
+                local *PAGI::Server::Connection::_h2_wait_for_stream_drain = sub { shift @drains };
+
+                my $app = async sub {
+                    my ($scope, $receive, $send) = @_;
+                    my $state = $scope->{'pagi.connection'};
+                    $state->on_complete(sub { ++$completions });
+                    await $receive->();
+                    await $send->({ type => 'http.response.start', status => 200,
+                        headers => [], trailers => $case eq 'trailers' ? 1 : 0 });
+                    my ($first, $last, $read);
+                    if ($case eq 'chunks') {
+                        # HTTP/2 begins streaming on the first body.
+                        await $send->({ type => 'http.response.body', body => 'init', more => 1 })
+                            if $version == 2;
+                        $read = $receive->();
+                        $first = $send->({ type => 'http.response.body', body => 'a', more => 1 });
+                        $last = $send->({ type => 'http.response.body', body => 'b', more => 0 });
+                    } else {
+                        $read = $receive->() if $case eq 'parked_file';
+                        $first = $send->({ type => 'http.response.body', file => __FILE__, length => 1 });
+                        $last = $case eq 'trailers'
+                            ? $send->({ type => 'http.response.trailers', headers => [['x-test', 'ok']] })
+                            : $first;
+                        $read //= $receive->();
+                    }
+                    ok(!$first->is_ready && !$last->is_ready, 'output is blocked');
+                    ok(!$read->is_ready, 'receive waits for output');
+                    $first_gate->done;
+                    if ($case eq 'chunks') {
+                        ok($first->is_done && !$last->is_ready, 'only the first chunk finished');
+                        ok($state->is_connected && !$state->response_complete, 'still sending');
+                        ok(!$read->is_ready, 'the final chunk is still blocked');
+                        $last_gate->done;
+                    }
+                    await $first;
+                    await $last;
+                    ok($state->response_complete, 'the final send completed the request');
+                    is(await $read, { type => 'http.disconnect' }, 'receive saw the clean end');
+                    $watch{returned} = 1;
+                };
+                $run->('http', undef, app => $app, watch => \%watch,
+                    settled => sub { $watch{returned} },
+                    server_opts => $case eq 'chunks'
+                        ? { write_high_watermark => 0 }
+                        : { sync_file_threshold => 0 });
+                ok($watch{returned}, 'application finished');
+                is($completions, 1, 'one completion callback');
+            };
+        }
+    };
+}
 
 done_testing;

@@ -763,7 +763,9 @@ sub _init_h2_session {
         on_close => sub {
             my ($stream_id, $error_code) = @_;
             return unless $weak_self;
-            $weak_self->_h2_on_close($stream_id, $error_code);
+            my $session = $weak_self->{h2_session};
+            $weak_self->_h2_on_close($stream_id, $error_code,
+                $session && $session->_peer_reset($stream_id));
         },
         on_frame_sent => sub {
             my ($stream_id, $type, $flags) = @_;
@@ -1482,21 +1484,14 @@ sub _h2_refusal_complete {
 sub _sse_scope_end_event  { return { type => 'sse.disconnect' } }
 sub _ws_refusal_end_event { return { type => 'http.disconnect' } }
 
-# That same answer for one HTTP/2 stream, or undef while this scope has not so
-# ended. The send machine's state is the whole fact -- it reaches these states
-# only through the application's own terminal event -- so a server-decided end
-# (shutdown, idle timeout) or a transport that goes away is never one of them.
-# Nor is an accepted WebSocket's own close: that one delivers its
-# websocket.disconnect through the receive queue. The h1 twins are the
-# $clean_end and $refusal_over predicates in the h1 sse and websocket receives.
+# SSE and WebSocket have their own end events. HTTP reads the request's
+# connection state directly, since its final send can still be queued.
 sub _h2_scope_end_event {
     my ($stream) = @_;
     return _h2_refusal_complete($stream) ? _ws_refusal_end_event() : undef
         if $stream->{is_websocket};
-    my $kind = $stream->{is_sse} ? 'sse' : 'http';
-    return undef
-        unless PAGI::Server::EventValidator::scope_send_clean($kind, $stream->{seq_state});
-    return $kind eq 'sse' ? _sse_scope_end_event() : { type => 'http.disconnect' };
+    return PAGI::Server::EventValidator::scope_send_clean('sse', $stream->{seq_state})
+        ? _sse_scope_end_event() : undef;
 }
 
 # This scope's output has reached its clean terminal event, while the
@@ -1580,7 +1575,7 @@ sub _h2_mark_stream_closed {
 }
 
 sub _h2_on_close {
-    my ($self, $stream_id, $error_code) = @_;
+    my ($self, $stream_id, $error_code, $peer_reset) = @_;
 
     my $stream = $self->{h2_streams}{$stream_id};
     return unless $stream;
@@ -1609,47 +1604,11 @@ sub _h2_on_close {
         $self->_h2_stop_sse_idle_timer($stream);
     }
 
-    # Drive this stream's own connection_state to its terminal state exactly
-    # once. Three outcomes, and the h2 error code alone does not separate
-    # them -- a server-sent END_STREAM closes a stream with error code 0 just
-    # as a client's clean close does:
-    #
-    #   1. seq_state 'complete' and no error code -- the whole response went
-    #      out and the stream ended cleanly: a completion, not a disconnect.
-    #   2. no error code but the response never reached 'complete' -- the
-    #      stream ended early with no h2-level error, which on this side only
-    #      the server can cause. (A declared-but-unsent-trailers response, or
-    #      any other response left started-but-incomplete, does NOT land
-    #      here today: the dispatch wrapper resets it with RST_STREAM
-    #      INTERNAL_ERROR -- a NONZERO code -- so that case falls into
-    #      outcome 3 below. This branch is kept for any other server-caused
-    #      clean end that leaves seq_state short of 'complete'.) An early
-    #      end to an unfinished response is an incomplete response per the
-    #      PAGI spec, and the fault is the server's: the client did nothing
-    #      and must not be blamed with 'client_closed'.
-    #   3. a nonzero error code -- the peer reset the stream (CANCEL,
-    #      INTERNAL_ERROR, ...): the client went away.
-    #
-    # Both marks are idempotent, so a stream the dispatch wrapper already
-    # marked (e.g. server_error before its own RST) keeps that first reason.
-    #
-    # A server-initiated per-stream teardown (idle timeout, keepalive
-    # timeout, ...) records its own token BEFORE driving the close, so it
-    # takes precedence over the generic 'client_closed' / 'server_error'
-    # fallbacks below -- in both the zero-error-code and nonzero-error-code
-    # $cs marks (outcomes 2 and 3), and in the queued disconnect events
-    # pushed further down. WebSocket keepalive timeout and SSE idle timeout
-    # are exactly the writers of that token, and both stream types attach a
-    # connection_state, so the $cs mark and the queued event agree on the
-    # same reason. The dispatch wrapper's own server-decided ends (no
-    # response started, a scope left incomplete) record it too, for the same
-    # reason.
-    #
-    # Every site below that needs "what token is this scope ending with"
-    # asks the ending record rather than spelling a fallback out again. The
-    # zero-error-code $cs mark is the one exception -- an early end with no
-    # h2 error code is the server's own doing, so its fallback is
-    # 'server_error', not 'client_closed'.
+    # nghttp2 reports zero both on normal completion and on RST_STREAM
+    # with NO_ERROR. An inbound reset abandons outstanding HTTP output.
+    # A completed WebSocket close handshake has its own rules. An earlier
+    # server reason (timeout, abort, etc.) always wins.
+    my $interrupted = $error_code || ($peer_reset && !$stream->{ws_peer_closed});
     if (my $cs = $stream->{connection_state}) {
         # Populate the peer's WebSocket Close before any _mark_* below, so the
         # first terminal callback reading close_code/close_reason sees the
@@ -1658,21 +1617,14 @@ sub _h2_on_close {
         # peer Close, or a reset), never the server's own code.
         $cs->_set_ws_close($self->_ws_peer_close_pair($stream))
             if $stream->{is_websocket};
-        # _h2_on_close runs only at FULL stream closure -- nghttp2 has seen
-        # END_STREAM from BOTH directions (the server's, queued with its Close,
-        # and the client's), or a reset. So the clean WebSocket end is settled
-        # HERE and only here: _h2_ws_clean_end's ws_peer_closed conjunct means a
-        # validated peer Close, and the zero error code means the client closed
-        # its half with END_STREAM rather than a reset -- together the completed
-        # handshake AND the full stream closure RFC 8441 5 requires. The dispatch
-        # tail defers to this owner for both initiators (see its ws_closing ||
-        # ws_peer_closed guard) so a completed handshake is never marked clean at
-        # the peer's Close frame, before the client's END_STREAM.
+
+        # A validated peer Close followed by NO_ERROR still completes
+        # the WebSocket handshake, including a peer reset after Close.
         my $clean = $stream->{is_websocket}
                   ? _h2_ws_clean_end($stream)
                   : PAGI::Server::EventValidator::scope_send_clean(
                         ($stream->{is_sse} ? 'sse' : 'http'), $stream->{seq_state});
-        if ($clean && !$error_code) {
+        if ($clean && !$interrupted) {
             $cs->_mark_complete;
         } elsif ($stream->{is_websocket} && $stream->{ws_closing}) {
             # An app-initiated closing phase that did NOT complete the
@@ -1690,7 +1642,7 @@ sub _h2_on_close {
                 detail => 'WebSocket stream terminated before the closing handshake completed');
             $cs->_mark_disconnected($self->_end_reason($stream),
                 $self->_end_detail($stream));
-        } elsif (!$error_code) {
+        } elsif (!$interrupted) {
             # Record the token on the stream before marking, so the events
             # queued below carry the same reason as the object (spec:
             # Agreement with disconnect events). An earlier server-decided
@@ -2298,7 +2250,8 @@ sub _h2_create_receive {
     # A clean end and a reset both report http.disconnect. A reset also
     # sets body_complete to wake readers. Once one reader takes the queued
     # disconnect, the others must still see the close before reading the body.
-    my $scope_ended = sub { $stream_state->{h2_closed} || _h2_scope_end_event($stream_state) };
+    my $connection = $stream_state->{connection_state};
+    my $scope_ended = sub { $stream_state->{h2_closed} || $connection->response_complete };
 
     return sub {
         return Future->done({ type => 'http.disconnect' }) unless $weak_self;
@@ -2447,8 +2400,7 @@ sub _h2_create_send {
     # start is sent) for a 204 or 304 status (PAGI Www.pod "HEAD Requests"
     # and "Statuses Without Content"; RFC 9113 8.1.1).
     my $no_content = (($stream_state->{pseudo}{':method'} // '') eq 'HEAD');
-    # Set once, from http.response.start's own 'trailers' flag (section 6
-    # below), and never changed again. $data_callback's no_end computation
+    # Set once from http.response.start. The data callback's no_end computation
     # MUST key off this rather than $ss->{seq_state}: the trailers arm
     # advances that mirror to 'complete' as soon as the app's send() call
     # is made, which can be BEFORE the data provider has actually drained
@@ -2622,38 +2574,8 @@ sub _h2_create_send {
         $weak_self->_h2_write_pending;
     };
 
-    # Shared preamble for the file/fh body arms below (extraction, not a
-    # redesign -- see the arms themselves for why each piece sits where it
-    # does). Split in two because the two pieces cross the arms' own
-    # eval boundary: the file arm must report an illegal-sequence error
-    # (from advance_http) ahead of a misleading "File not found" from its
-    # own -f/-r checks, but must NOT have submitted response headers to the
-    # client before those checks pass -- so the sequence advance runs
-    # BEFORE the arm's eval (a comment-preserving-only move: advance_http
-    # is a pure function, and a caught vs. uncaught throw here already
-    # behaved identically before this extraction, since $seq is simply
-    # never reassigned on a throw either way), while the streaming-start
-    # call must stay INSIDE the eval, at each arm's own correct position
-    # relative to its own pre-checks, so a failure there still rolls back
-    # via the shared tail below instead of leaking a submitted-but-broken
-    # response.
-
-    # Outside-eval half: snapshot+advance+mirror the sequence state ahead
-    # of either arm's own validity checks. Returns the pre-advance $seq so
-    # the tail helper below can roll back to it on failure.
-    my $advance_seq_for_body = sub {
-        my ($ss, $event) = @_;
-        my $seq_before = $seq;
-        $seq = PAGI::Server::EventValidator::advance_http($seq, $event);
-        $publish->($seq);
-        return $seq_before;
-    };
-
-    # Inside-eval half: submit the streaming response exactly once, the
-    # first time either arm actually has a chunk ready to send. Each arm
-    # calls this at its own correct point (after its own pre-checks, so a
-    # failed check never causes headers to reach the client for a response
-    # that goes on to fail).
+    # Start file and filehandle responses only after their initial
+    # checks pass, so a recoverable error can still roll the sequence back.
     my $ensure_h2_streaming_started = sub {
         my ($ss) = @_;
         return if $streaming_started;
@@ -2667,14 +2589,10 @@ sub _h2_create_send {
         $weak_self->_h2_write_pending;
     };
 
-    # Shared failure-rollback-or-finish tail for the file/fh body arms:
-    # given the arm's own eval result, either rolls $seq back to its
-    # pre-event value and re-raises (recoverable per contract, unless the
-    # stream is simply gone -- a quiet no-op), or marks the body stream's
-    # EOF pending on success. Mirrors the h1 send closure's
-    # advance-then-rollback pattern.
+    # File and filehandle failures restore the pre-send sequence so the
+    # application can recover while the stream is open.
     my $finish_or_rollback_body_send = sub {
-        my ($ok, $err, $ss, $seq_before) = @_;
+        my ($ok, $err, $seq_before) = @_;
         if (!$ok) {
             return if $err eq $STREAM_GONE;   # client reset: quiet no-op
             $seq = $seq_before;                # recoverable, per contract
@@ -2684,7 +2602,7 @@ sub _h2_create_send {
         $finish_body_stream->();
     };
 
-    my $send_event = async sub {
+    return async sub {
         my ($event) = @_;
         return unless $weak_self;
 
@@ -2710,23 +2628,33 @@ sub _h2_create_send {
             return;
         }
 
-        # 1. Shape validation (mandatory)
         PAGI::Server::EventValidator::validate_http_send(
             $event, { extensions => $weak_self->{extensions} });
 
-        # 2. No content: the server suppresses the body of a HEAD response
-        # (PAGI Www.pod "HEAD Requests") and of a 204 or 304 one
-        # ("Statuses Without Content"). The app responds as it would
-        # otherwise; we discard payloads, never open file/fh, and
-        # accept-and-discard trailers. Sequence state still advances so the
-        # lifecycle (completion, post-complete raises) matches a response
-        # with content. A start's status sets $no_content in section 6, once
-        # the start has passed the sequence check.
-        if ($no_content && ($type eq 'http.response.body' || $type eq 'http.response.trailers')) {
-            $seq = PAGI::Server::EventValidator::advance_http($seq, $event);
-            $publish->($seq);
-            if ($seq eq 'complete' && !$ss->{h2_no_content_finished}) {
-                $ss->{h2_no_content_finished} = 1;
+        # Reserve the event in call order, as on HTTP/1. The next call may
+        # advance $seq while this one waits, so keep this event's own result.
+        my $seq_before = $seq;
+        my $next = PAGI::Server::EventValidator::advance_http($seq, $event);
+        $seq = $next;
+        $publish->($next);
+
+        if ($type eq 'http.response.start') {
+            $no_content ||= $event->{status} == 204 || $event->{status} == 304;
+        }
+        my $discard = $no_content
+            && ($type eq 'http.response.body' || $type eq 'http.response.trailers');
+        my ($turn, $paced);
+        unless ($discard) {
+            $turn = $weak_self->_join_send_queue($event, $ss);
+            if (my $wait = $turn->{waiting}) {
+                await $wait;
+                return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
+            }
+        }
+
+        # For HEAD, 204 and 304, suppress payloads without opening file/fh.
+        if ($discard) {
+            if ($next eq 'complete') {
                 $weak_self->{h2_session}->submit_response($stream_id,
                     status  => $status,
                     headers => \@response_headers,
@@ -2734,55 +2662,18 @@ sub _h2_create_send {
                 );
                 $weak_self->_h2_write_pending;
             }
-            # Nothing is sent for it, but an application that streams such a
-            # response sends as often and holds the loop as long: a body send
-            # with more is counted against the worker's max_sends_per_turn
-            # like any other. (A file or fh body ends the response whatever
-            # its more says, and a response's last send is not counted.)
-            # Written out here, not behind a call, as a performance
-            # optimization (see PAGI::Server's _budget_spent). A discarded
-            # send holds no place in the stream's order, so it has none to
-            # give up before it waits.
+            # Discarded chunks still count against the send budget.
             if ($type eq 'http.response.body' && $event->{more}
                     && !defined $event->{file} && !defined $event->{fh}
                     and my $server = $weak_self->{server}) {
                 my $limit = $server->{max_sends_per_turn};
-                my $paced;
                 $paced = $server->_budget_spent($ss) if $limit && ++$server->{_paced_sends} > $limit;
-                await $paced if $paced;
             }
-            return;
         }
 
-        # 3. http.response.trailers (design §8.3): submits the trailing
-        # HEADERS block with END_STREAM, completing a response that declared
-        # trailers at start. advance-then-rollback (mirrored from
-        # _create_send's chunked-framing check): the sequence machine
-        # and its $ss mirror advance FIRST, then the native submit is
-        # attempted (directly here, or via $deliver_trailer_eof above --
-        # see the closure-top comment for why). advance_http itself may
-        # die here (trailers undeclared or body not yet complete) -- that
-        # propagates unrolled-back, same as validate_http_send's shape
-        # check above, since $seq was never reassigned in that case. If
-        # submit_trailer throws, both are rolled back to their pre-event
-        # value and the error propagates: the app's return then lands in
-        # the existing incomplete-response arm (RST NGHTTP2_INTERNAL_ERROR)
-        # -- the same machinery a dropped body chunk already relies on, not
-        # duplicated here.
-        if ($type eq 'http.response.trailers') {
-            my $seq_before = $seq;
-            $seq = PAGI::Server::EventValidator::advance_http($seq, $event);
-            $publish->($seq);
-            # Take this send's turn on the stream (see _join_send_queue):
-            # validated now, processed once the sends issued before it
-            # have finished.
-            my $turn = $weak_self->_join_send_queue($event, $ss);
-            if (my $wait = $turn->{waiting}) {
-                await $wait;
-                return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
-            }
-
-            # Empty/absent headers still calls submit_trailer with [] --
+        # A native submit failure restores the previous sequence, just
+        # as a failed file send does. Empty trailers still end the response.
+        elsif ($type eq 'http.response.trailers') {
             # trailers were declared and must still terminate the response.
             my $trailer_headers = [
                 map { [_validate_header_name($_->[0]), _validate_header_value($_->[1])] }
@@ -2849,55 +2740,20 @@ sub _h2_create_send {
                 die $err;
             }
 
-            # Stream-existence re-check, same discipline as every sibling
-            # await site's own $ss re-fetch (e.g. $emit_chunk above): the
-            # connection-liveness check at :1524 only covers the deferred
-            # branch and only the connection, not this stream specifically.
-            # Placed AFTER the rollback above (not folded into :1524) so a
-            # deferred native failure still reaches its rollback+die even if
-            # the stream looks gone by the time we get here -- only the
-            # success-path tail below, which is about to call resume_stream/
-            # _h2_write_pending on this stream id again, needs the guard.
-            # A gone stream here is the h2_closed carve-out's ordinary
-            # "successful no-op" case: the trailers already landed (ok=1)
-            # before the stream went away, so returning quietly is correct,
-            # not a swallowed error.
-            $ss = $weak_self ? $weak_self->{h2_streams}{$stream_id} : undef;
-            return if !$ss || $ss->{h2_closed};
+            # Roll back any native error before checking for a closed stream.
+            return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
 
             # Flush any still-queued DATA before the trailing HEADERS --
             # nghttp2 orders trailers after queued data on its own, but the
             # stream must be resumed if the data callback had deferred.
             $weak_self->{h2_session}->resume_stream($stream_id) if $streaming_started;
             $weak_self->_h2_write_pending;
-            return;
         }
 
-        # 4. file body: streamed through the send queue via $emit_chunk, one
-        # chunk at a time, under this stream's own backpressure. The type
-        # guard (not just "defined $event->{file}") keeps a nonconforming
-        # http.response.start carrying a stray 'file' key from being
-        # misrouted into this arm.
-        if ($type eq 'http.response.body' && defined $event->{file}) {
+        elsif ($type eq 'http.response.body' && defined $event->{file}) {
             my $file   = $event->{file};
             my $offset = $event->{offset} // 0;
             my $length = $event->{length};
-
-            # Snapshot+advance BEFORE the -f/-r checks (and the checks live
-            # inside the eval below) so a file event arriving in an illegal
-            # sequence state reports the SEQUENCE error, not a misleading
-            # "File not found" -- h1 parity. A failed file send must NOT
-            # mark the response complete, so on failure $seq rolls back to
-            # $seq_before exactly as the h1 twin in _create_send does.
-            my $seq_before = $advance_seq_for_body->($ss, $event);
-            # Take this send's turn on the stream (see _join_send_queue):
-            # validated now, processed once the sends issued before it
-            # have finished.
-            my $turn = $weak_self->_join_send_queue($event, $ss);
-            if (my $wait = $turn->{waiting}) {
-                await $wait;
-                return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
-            }
 
             my $ok = eval {
                 die "File not found: $file\n"  unless -f $file;
@@ -2939,28 +2795,12 @@ sub _h2_create_send {
                 }
                 1;
             };
-            $finish_or_rollback_body_send->($ok, $@, $ss, $seq_before);
-            return;
+            $finish_or_rollback_body_send->($ok, $@, $seq_before);
         }
 
-        # 5. fh body: streamed through the send queue via $emit_chunk, one
-        # chunk at a time, under this stream's own backpressure. The
-        # application owns $fh (opened before the send, closed or not by the
-        # app afterward) -- the server never closes it. Mirrors the file arm
-        # above; the read loop is adapted from h1's _send_fh_response. The
-        # type guard mirrors the file arm's M1 fix above.
-        if ($type eq 'http.response.body' && defined $event->{fh}) {
+        # The application owns the filehandle and closes it.
+        elsif ($type eq 'http.response.body' && defined $event->{fh}) {
             my $fh = $event->{fh};
-
-            my $seq_before = $advance_seq_for_body->($ss, $event);
-            # Take this send's turn on the stream (see _join_send_queue):
-            # validated now, processed once the sends issued before it
-            # have finished.
-            my $turn = $weak_self->_join_send_queue($event, $ss);
-            if (my $wait = $turn->{waiting}) {
-                await $wait;
-                return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
-            }
 
             my $ok = eval {
                 $ensure_h2_streaming_started->($ss);
@@ -2989,35 +2829,10 @@ sub _h2_create_send {
                 }
                 1;
             };
-            $finish_or_rollback_body_send->($ok, $@, $ss, $seq_before);
-            return;
+            $finish_or_rollback_body_send->($ok, $@, $seq_before);
         }
 
-        # 6. Sequence enforcement (start / plain body / fullflush). advance_http
-        # is deliberately called from four places in this sub — the HEAD
-        # block above, the file arm, the fh arm, and here — each has
-        # different pre/post-state needs; do not consolidate them.
-        $seq = PAGI::Server::EventValidator::advance_http($seq, $event);
-        $publish->($seq);
-        # An accepted start with a 204 or 304 status has no content.
-        # Decided here, when the start is sent and has passed the sequence
-        # check (sends are validated in call order), not when it is
-        # processed: body events sent behind it are checked before then. A
-        # rejected start (a second one) never reaches this line.
-        if ($type eq 'http.response.start') {
-            my $start_status = $event->{status};
-            $no_content ||= $start_status == 204 || $start_status == 304;
-        }
-        # Take this send's turn on the stream (see _join_send_queue): validated
-        # now, processed once the sends issued before it have finished.
-        my $turn = $weak_self->_join_send_queue($event, $ss);
-        if (my $wait = $turn->{waiting}) {
-            await $wait;
-            return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
-        }
-        my $paced;
-
-        if ($type eq 'http.response.start') {
+        elsif ($type eq 'http.response.start') {
             $ss->{response_started} = 1;
             $ss->{connection_state}->_mark_response_started if $ss->{connection_state};
             $trailers_declared = 1 if $event->{trailers};
@@ -3065,9 +2880,7 @@ sub _h2_create_send {
                     # streams.
                     if (($ss->{send_queue_bytes} // 0) >= $weak_self->{write_high_watermark}) {
                         await $weak_self->_h2_wait_for_stream_drain($stream_id);
-                        return unless $weak_self;
-                        return if $weak_self->{closed};
-                        return unless $weak_self->{h2_streams}{$stream_id};
+                        return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
                     }
                     $weak_self->_h2_enqueue($ss, $body) if length $body;
                     # Synchronous — app send path, not nghttp2 extract.
@@ -3088,9 +2901,7 @@ sub _h2_create_send {
                     # stream's send queue (per-stream), not the shared TCP buffer.
                     if (($ss->{send_queue_bytes} // 0) >= $weak_self->{write_high_watermark}) {
                         await $weak_self->_h2_wait_for_stream_drain($stream_id);
-                        return unless $weak_self;
-                        return if $weak_self->{closed};
-                        return unless $weak_self->{h2_streams}{$stream_id};
+                        return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
                     }
                     $eof_pending = 1;
                     $weak_self->_h2_enqueue($ss, $body) if length $body;
@@ -3098,7 +2909,7 @@ sub _h2_create_send {
                     $weak_self->_h2_notify_transport_write($ss);
                     $weak_self->{h2_session}->resume_stream($stream_id);
                     $weak_self->_h2_write_pending;
-                } elsif ($seq eq 'awaiting_trailers') {
+                } elsif ($next eq 'awaiting_trailers') {
                     # Trailers were declared and this is the (single-shot)
                     # terminal body event: a plain submit_response would set
                     # END_STREAM immediately, ending the stream before the
@@ -3146,21 +2957,10 @@ sub _h2_create_send {
             undef $turn;
             await $paced;
         }
-    };
 
-    # One site for every terminal event this machine produces -- body,
-    # trailers, a HEAD response's suppressed body, and the refusal the
-    # WebSocket and SSE scopes delegate here. Its own state is the whole fact,
-    # so a chunk with more => 1 never reaches it and a rolled-back send fails
-    # the Future first. The wire rule for the same moment is _h2_on_frame_sent.
-    return sub {
-        my ($event) = @_;
-        return $send_event->($event)->on_done(sub {
-            return unless $weak_self
-                && PAGI::Server::EventValidator::scope_send_clean('http', $seq);
-            my $ss = $weak_self->{h2_streams}{$stream_id} or return;
-            $weak_self->_h2_end_scope_output($ss);
-        });
+        $weak_self->_h2_end_scope_output($ss)
+            if $weak_self && PAGI::Server::EventValidator::scope_send_clean('http', $next);
+        return;
     };
 }
 
@@ -6587,12 +6387,10 @@ sub _create_receive {
             \%cap, { type => 'http.disconnect' }, $parked);
     };
 
-    # This scope's clean end, read off the send machine like the h2 twin.
-    # Every site that would otherwise park asks it first.
-    my $scope_ended = sub {
-        return 0 unless $weak_self;
-        return PAGI::Server::EventValidator::scope_send_clean('http', $weak_self->{h1_seq});
-    };
+    # The sequence can already include a queued final send. This request's
+    # connection state records when its output actually finishes.
+    my $connection = $self->{current_connection_state};
+    my $scope_ended = sub { $connection && $connection->response_complete };
 
     # Return a wrapper that tracks the Future from the async receive
     return sub {
@@ -7157,7 +6955,7 @@ async sub _send_http_event {
     # callbacks remain deferred by ConnectionState.
     $weak_self->_h1_end_scope_output
         if $weak_self
-        && PAGI::Server::EventValidator::scope_send_clean('http', $state->{seq});
+        && PAGI::Server::EventValidator::scope_send_clean('http', $seq);
 
     # Paced, and past the worker's count (PAGI::Server's _budget_spent): its work is
     # done. It gives up its place in the scope's order, so the sends behind it

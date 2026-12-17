@@ -50,4 +50,20 @@ subtest 'repeated receives preserve body position and wake for new data' => sub 
     $after->cancel;
 };
 
+subtest 'a retained receive belongs to the completed keep-alive request' => sub {
+    my $conn = PAGI::Server::Connection->new;
+    $conn->{current_connection_state} = PAGI::Server::ConnectionState->new(connection => $conn);
+    my $receive = $conn->_create_receive({ content_length => 0 });
+    $receive->()->get;
+    $conn->_h1_end_scope_output;
+
+    # The connection now carries a different request.
+    $conn->{h1_seq} = 'initial';
+    $conn->{current_connection_state} = PAGI::Server::ConnectionState->new(connection => $conn);
+    my $later = $receive->();
+    ok($later->is_done, 'the old receive did not park on the new request');
+    is($later->get, { type => 'http.disconnect' }, 'the old scope ended') if $later->is_done;
+    ok($conn->{current_connection_state}->is_connected, 'the next request is still live');
+};
+
 done_testing;
