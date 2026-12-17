@@ -2295,11 +2295,10 @@ sub _h2_create_receive {
             \%cap, { type => 'http.disconnect' }, $parked);
     };
 
-    # This scope's clean end, asked ahead of the transport's state everywhere,
-    # because it is the scope's ending that decides what a call reports (Www.pod
-    # "Receiving after the scope's end"). The websocket and sse closures ask the
-    # same predicate; the h1 twin is _create_receive's own $scope_ended.
-    my $scope_ended = sub { _h2_scope_end_event($stream_state) ? 1 : 0 };
+    # A clean end and a reset both report http.disconnect. A reset also
+    # sets body_complete to wake readers. Once one reader takes the queued
+    # disconnect, the others must still see the close before reading the body.
+    my $scope_ended = sub { $stream_state->{h2_closed} || _h2_scope_end_event($stream_state) };
 
     return sub {
         return Future->done({ type => 'http.disconnect' }) unless $weak_self;
@@ -3772,16 +3771,12 @@ sub _h2_create_sse_receive {
 
     weaken(my $weak_self = $self);
 
-    # This fallback must name whatever the stream's connection_state was
-    # marked with, not a hardcoded 'client_closed'. The stream may already be
-    # gone by the time a parked receive resumes; the connection's own ending
-    # record answers then, because a connection-level end records its reason
-    # onto every stream still open before any of this is asked.
+    # The scope keeps its own reason after the stream leaves h2_streams.
+    # The connection can still be serving other streams at that point.
     my $sse_disconnect = sub {
-        return { type => 'sse.disconnect', reason => 'client_closed' } unless $weak_self;
         return {
             type   => 'sse.disconnect',
-            reason => $weak_self->_end_reason($weak_self->{h2_streams}{$stream_id} // $weak_self),
+            reason => $stream_state->{connection_state}->disconnect_reason // 'client_closed',
         };
     };
 
@@ -3837,17 +3832,9 @@ sub _h2_create_sse_receive {
                 return shift @{$ss->{receive_queue}};
             }
 
-            # First call returns sse.request once the full body has arrived.
-            # A POST body still streaming across DATA frames must not be
-            # truncated behind a truthful more=>0 -- wait for body_complete
-            # (set on END_STREAM or stream close, see _h2_on_body/_h2_on_close)
-            # before delivering it as a single terminal event. This is the
-            # smaller change relative to reworking sse.request into a
-            # truthful multi-chunk stream: the wire shape here was already
-            # one-shot, so completing that contract fixes the dispatch-timing
-            # bug (design section 11.1) without touching the event shape.
+            # SSE delivers the whole POST body in one sse.request.
             if (!$ss->{sse_request_sent}) {
-                while (!$ss->{body_complete}) {
+                while (1) {
                     # The scope ended cleanly under this call -- the
                     # application's own sse.close, sent from another Future
                     # while this one waits for the request body. The end is
@@ -3871,6 +3858,10 @@ sub _h2_create_sse_receive {
                     return await $disconnect->($parked)
                         if !$weak_self->_h2_stream_alive($stream_id);
 
+                    # A reset sets body_complete too. Check for closure on
+                    # every wake, even if another reader took the disconnect.
+                    last if $ss->{body_complete};
+
                     if (!$ss->{body_pending}) {
                         $ss->{body_pending} = Future->new;
                     }
@@ -3883,18 +3874,6 @@ sub _h2_create_sse_receive {
                     # the scope's own ending with it.
                     return await $disconnect->($parked)
                         unless $ss || _h2_scope_end_event($stream_state);
-                }
-
-                # body_complete can flip true on the very wake that also
-                # queued a terminal event -- e.g. _h2_on_close sets
-                # body_complete AND pushes sse.disconnect before waking
-                # body_pending. That queued event must win over delivering
-                # a (possibly truncated) body: the loop's own queue check
-                # only runs at the top of an iteration, so a queue entry
-                # that arrives on the wake that also satisfies the while
-                # condition is never seen there.
-                if (@{$ss->{receive_queue}}) {
-                    return shift @{$ss->{receive_queue}};
                 }
 
                 $ss->{sse_request_sent} = 1;

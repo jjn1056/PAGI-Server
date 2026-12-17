@@ -156,9 +156,10 @@ sub complete_h2_handshake {
 }
 
 sub exchange_frames {
-    my ($client, $client_sock, $rounds) = @_;
+    my ($client, $client_sock, $rounds, $until) = @_;
     return bounded(sub {
         for (1 .. ($rounds // 20)) {
+            last if $until && $until->();
             $loop->loop_once(0.05);
             next unless defined fileno($client_sock);   # the client may have left
             my $buf = '';
@@ -294,6 +295,111 @@ for my $kind (@KINDS) {
         eval { $stream_io->close_now };
         shutdown_server($server);
     };
+}
+
+# A reset can wake several readers before the stream entry is removed.
+# HTTP has delivered the prefix by then. SSE still holds it for a single
+# sse.request, which it may deliver only if the client finishes the body.
+for my $kind (qw(http sse)) {
+    # CANCEL (8) exercises both reader timings. NO_ERROR (0) gives an
+    # unfinished response a distinct reason, which must survive removal.
+    for my $case (['same turn', 8], ['already pending', 8], ['same turn', 0]) {
+        my ($second, $code) = @$case;
+        subtest "h2 $kind: reset ($code) during POST, second receive $second" => sub {
+            reset_case();
+            my ($target, $sibling, $prefix, $first, $other, $reason, @events);
+            my $removed = Future->new;
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                my $cs = $scope->{'pagi.connection'};
+                if ($scope->{path} eq '/sibling') {
+                    $sibling = $cs;
+                    my $body = '';
+                    while (1) {
+                        my $event = await $receive->();
+                        die "sibling disconnected" unless $event->{type} eq "$kind.request";
+                        $body .= $event->{body};
+                        last unless $event->{more};
+                    }
+                    if ($kind eq 'sse') {
+                        await $send->({ type => 'sse.start' });
+                        await $send->({ type => 'sse.send', data => $body });
+                        await $send->({ type => 'sse.close' });
+                    } else {
+                        await $send->({ type => 'http.response.start', status => 200, headers => [] });
+                        await $send->({ type => 'http.response.body', body => $body });
+                    }
+                    return;
+                }
+
+                $target = $cs;
+                $prefix = await $receive->() if $kind eq 'http';
+                $first = $receive->();
+                $other = $receive->() if $second eq 'already pending';
+                push @events, await $first;
+                $reason = $cs->disconnect_reason;
+                push @events, await ($other // $receive->());
+                await $removed;
+                push @events, await $receive->();
+                return;
+            };
+
+            # Only calls made after the reset count towards the limit.
+            my $limit = $second eq 'already pending' ? 1 : 2;
+            my ($conn, $io, $sock, $server) = create_h2_connection(
+                app => $app, server_opts => { max_disconnect_receives => $limit });
+            my (%body, %closed);
+            my $client = create_client(
+                on_data_chunk_recv => sub { $body{$_[0]} .= $_[1]; 0 },
+                on_stream_close    => sub { $closed{$_[0]} = $_[1]; 0 },
+            );
+            complete_h2_handshake($client, $sock);
+            my ($sid, $sib) = map {
+                $client->submit_request(
+                    method => 'POST', path => $_, scheme => 'http', authority => 'localhost',
+                    headers => $kind eq 'sse' ? [['accept', 'text/event-stream']] : [],
+                    body => sub { return undef },
+                )
+            } qw(/target /sibling);
+            $sock->syswrite($client->mem_send);
+            exchange_frames($client, $sock, 60, sub { $target && $sibling });
+
+            send_stream_data($client, $sock, $sid, 'abc', 0);
+            exchange_frames($client, $sock, 60, sub {
+                return $kind eq 'http' ? $prefix : $conn->{h2_streams}{$sid}{body} eq 'abc';
+            });
+            if ($kind eq 'http') {
+                is($prefix, { type => 'http.request', body => 'abc', more => 1 }, 'prefix delivered');
+            } else {
+                is($conn->{h2_streams}{$sid}{body}, 'abc', 'prefix buffered before reset');
+            }
+            ok($first && !$first->is_ready, 'first receive pending at reset');
+            ok($other && !$other->is_ready, 'second receive pending at reset')
+                if $second eq 'already pending';
+
+            $client->submit_rst_stream($sid, $code);
+            $sock->syswrite($client->mem_send);
+            exchange_frames($client, $sock, 60, sub { !exists $conn->{h2_streams}{$sid} });
+            ok(!exists $conn->{h2_streams}{$sid}, 'stream removed before the late receive');
+            $removed->done;
+            exchange_frames($client, $sock, 60, sub { @events == 3 });
+            is($reason, $code == 8 ? 'client_closed' : 'server_error', 'scope records the reset');
+            my $expected = $kind eq 'sse'
+                ? { type => 'sse.disconnect', reason => $reason }
+                : { type => 'http.disconnect' };
+            is(\@events, [ ($expected) x 3 ], 'every reader sees disconnect, never a final body');
+
+            ok($sibling && $sibling->is_connected, 'sibling still connected');
+            send_stream_data($client, $sock, $sib, 'alive', 1);
+            exchange_frames($client, $sock, 60, sub { exists $closed{$sib} });
+            is($body{$sib}, $kind eq 'sse' ? "data: alive\n\n" : 'alive', 'sibling echoed the full body');
+            is($closed{$sib}, 0, 'sibling ended cleanly');
+            ok(!$ALARM_FIRED, 'the pump finished without the test alarm');
+
+            eval { $io->close_now };
+            shutdown_server($server);
+        };
+    }
 }
 
 # ============================================================
