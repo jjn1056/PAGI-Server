@@ -336,7 +336,7 @@ my %DELIVERED = (websocket => 1, sse => 0, http => 0);
 # The line the existing app-exception path logs when the failed receive ends
 # the coroutine. The cap does not suppress it and does not replace it.
 my %APP_ERROR_H1 = (
-    websocket => 'PAGI application error (WebSocket)',
+    websocket => 'PAGI application error after scope end (websocket)',
     sse       => 'PAGI application error (SSE)',
     http      => 'PAGI application error (after response complete)',
 );

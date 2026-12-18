@@ -134,9 +134,9 @@ sub make_app {
 
         if ($case eq 'mid') {
             my $sf = $send->({ type => 'http.response.body', body => 'tail', more => 0 });
-            await Future->wait_any($sf->without_cancel, $loop->delay_future(after => 1));
+            await Future->wait_any(Future->wait_all($sf->without_cancel), $loop->delay_future(after => 1));
             $r->{term_send} = !$sf->is_ready ? 'PENDING'
-                            : $sf->is_failed ? 'FAILED:' . ($sf->failure)[0] : 'resolved';
+                            : $sf->is_failed ? [($sf->failure)[1,2]] : 'resolved';
         }
         $r->{app_done} = 1;
         return;
@@ -287,26 +287,26 @@ my @rows = (
 my %expect = (
     # label                   => [ recv type,              recv reason,     term_send ]
     'h1 ws pre close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
-    'h1 ws mid close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => 'resolved' },
+    'h1 ws mid close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => ['pagi.disconnected', 'client_closed'] },
     'h1 ws post'         => { type => 'http.disconnect', reason => undef, obj_reason => undef,
                               complete => 1,                                               term => '-' },
     'h1 ws acc close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
     'h1 sse pre close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => '-' },
-    'h1 sse mid close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => 'resolved' },
+    'h1 sse mid close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => ['pagi.disconnected', 'client_closed'] },
     'h1 sse post'        => { type => 'sse.disconnect', reason => undef, obj_reason => undef,
                               complete => 1,                                               term => '-' },
     'h2 ws pre rst'      => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
     'h2 ws pre close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
-    'h2 ws mid rst'      => { type => 'websocket.disconnect', reason => 'client_closed', term => 'resolved' },
-    'h2 ws mid close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => 'resolved' },
+    'h2 ws mid rst'      => { type => 'websocket.disconnect', reason => 'client_closed', term => ['pagi.disconnected', 'client_closed'] },
+    'h2 ws mid close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => ['pagi.disconnected', 'client_closed'] },
     'h2 ws post'         => { type => 'http.disconnect', reason => undef, obj_reason => undef,
                               complete => 1,                                               term => '-' },
     'h2 ws acc rst'      => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
     'h2 ws acc close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
     'h2 sse pre rst'     => { failure => 'pagi.disconnected', reason => 'client_closed', term => '-' },
     'h2 sse pre close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => '-' },
-    'h2 sse mid rst'     => { failure => 'pagi.disconnected', reason => 'client_closed', term => 'resolved' },
-    'h2 sse mid close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => 'resolved' },
+    'h2 sse mid rst'     => { failure => 'pagi.disconnected', reason => 'client_closed', term => ['pagi.disconnected', 'client_closed'] },
+    'h2 sse mid close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => ['pagi.disconnected', 'client_closed'] },
     'h2 sse post'        => { type => 'sse.disconnect', reason => undef, obj_reason => undef,
                               complete => 1,                                               term => '-' },
 
