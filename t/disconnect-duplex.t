@@ -93,4 +93,3 @@ for my $mode (qw(file worker_error fh)) {
 }
 
 done_testing;
-
