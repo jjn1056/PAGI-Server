@@ -23,6 +23,25 @@ sub pump {
     return 0;
 }
 
+sub open_request {
+    my ($app, $errors, %options) = @_;
+    socketpair(my $socket, my $peer, AF_UNIX, SOCK_STREAM, 0) or die $!;
+    $_->blocking(0) for $socket, $peer;
+    my $server = PAGI::Server->new(app => $app, quiet => 1, logger => sub {
+        push @$errors, $_[0]{message} if $_[0]{message} =~ /application error/i;
+    });
+    $loop->add($server);
+    my $stream = IO::Async::Stream->new(read_handle => $socket, write_handle => $socket, on_read => sub { 0 });
+    my $log = '';
+    open my $fh, '>', \$log or die $!;
+    my $conn = PAGI::Server::Connection->new(stream => $stream, app => $app, server => $server,
+        protocol => $protocol, access_log => $fh, %options,
+        _access_log_formatter => PAGI::Server->_compile_access_log_format('%s %B %X'));
+    $server->add_child($stream);
+    $conn->start;
+    return ($server, $conn, $peer, \$log);
+}
+
 # Identical message text. Only a matching category, reason and scope
 # identify an ordinary departure. After the last byte, a fault still matters.
 for my $case (
@@ -38,8 +57,6 @@ for my $case (
 ) {
     my ($phase, $category, $detail, $reason, $errors) = @$case;
     subtest join(' ', $phase, $category, $detail, $reason // 'complete') => sub {
-        socketpair(my $socket, my $peer, AF_UNIX, SOCK_STREAM, 0) or die $!;
-        $_->blocking(0) for $socket, $peer;
         my (@errors, $state, $parked);
         my $cleanup = Future->new;
         my $app = async sub {
@@ -56,18 +73,7 @@ for my $case (
             die "client_closed\n" if $category eq 'die';
             await Future->fail("client_closed\n", $category, $detail, 42);
         };
-        my $server = PAGI::Server->new(app => $app, quiet => 1, logger => sub {
-            push @errors, $_[0]{message} if $_[0]{message} =~ /application error/i;
-        });
-        $loop->add($server);
-        my $stream = IO::Async::Stream->new(read_handle => $socket, write_handle => $socket, on_read => sub { 0 });
-        my $log = '';
-        open my $fh, '>', \$log or die $!;
-        my $conn = PAGI::Server::Connection->new(stream => $stream, app => $app, server => $server,
-            protocol => $protocol, access_log => $fh,
-            _access_log_formatter => PAGI::Server->_compile_access_log_format('%s %B %X'));
-        $server->add_child($stream);
-        $conn->start;
+        my ($server, $conn, $peer, $log) = open_request($app, \@errors);
         syswrite $peer, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         ok pump(sub { $parked }), 'handler running';
         if ($reason) {
@@ -80,9 +86,81 @@ for my $case (
         is $state->disconnect_reason, $reason, 'scope outcome preserved';
         is scalar @errors, $errors, 'independent application errors reported once' or diag join(" ", @errors);
         my $status = $phase eq 'before' ? '- 0' : '200 2';
-        is $log, "$status " . ($reason // '-') . "\n", 'one record, actual start, bytes and reason';
-        $stream->close_now;
+        is $$log, "$status " . ($reason // '-') . "\n", 'one record, actual start, bytes and reason';
+        $conn->{stream}->close_now;
         $loop->remove($server);
     };
+}
+
+for my $fault (0, 1) {
+    subtest 'accepted WebSocket left open on ' . ($fault ? 'failure' : 'return') => sub {
+        my $app = async sub {
+            my ($scope, $receive, $send) = @_;
+            await $receive->();
+            await $send->({type => 'websocket.accept'});
+            die "handler failed\n" if $fault;
+        };
+        my ($server, $conn, $peer, $log) = open_request($app, []);
+        syswrite $peer, "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                      . "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                      . "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        ok pump(sub { $conn->{closed} }), 'handler exited';
+        is $$log, "101 0 server_error\n", 'the upgrade and interruption share one access record';
+        $loop->remove($server);
+    };
+}
+
+for my $case (['protocol_error', "X\r\n", 400], ['body_too_large', "4\r\nabcd\r\n", 413]) {
+    my ($reason, $chunk, $status) = @$case;
+    for my $output (qw(none inline fh)) {
+        subtest "$reason during $output output" => sub {
+            my ($read, $write, $blocked);
+            my $payload = 'must not be read';
+            open my $fh, '<', \$payload or die $!;
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                if ($output ne 'none') {
+                    await $send->({type => 'http.response.start', status => 200, headers => []});
+                    await $send->({type => 'http.response.body', body => 'progress', more => 1})
+                        if $output eq 'inline';
+                    $write = $send->({type => 'http.response.body',
+                        $output eq 'fh' ? (fh => $fh) : (body => $payload)});
+                    $blocked = !$write->is_ready;
+                }
+                $read = $receive->();
+                await Future->wait_all($read, $write // ());
+            };
+            my ($server, $conn, $peer, $log) = open_request($app, [],
+                max_body_size => 3, write_high_watermark => 8, write_low_watermark => 4);
+            # An fh cannot follow an inline body. Hold it before its first read.
+            my $size = $conn->can('_get_write_buffer_size');
+            no warnings 'redefine';
+            local *PAGI::Server::Connection::_get_write_buffer_size = sub {
+                $output eq 'fh' ? 8 : $size->(@_);
+            };
+            syswrite $peer, "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n$chunk";
+            my $wire = '';
+            ok pump(sub {
+                my $n = sysread $peer, my $bytes, 4096;
+                $wire .= $bytes if $n;
+                return defined $n && !$n;
+            }), 'server closed the stream';
+            for my $op ($read, $write // ()) {
+                is [$op && $op->is_failed ? ($op->failure)[1,2] : ()],
+                    ['pagi.disconnected', $reason], 'same failure in both directions';
+            }
+            if ($output eq 'none') {
+                like $wire, qr{^HTTP/1\.1 $status }, 'server supplied the error response';
+                is $$log, "$status 0 $reason\n", 'access log includes the status';
+            } else {
+                ok $blocked, 'terminal output was waiting for drain';
+                is tell($fh), 0, 'borrowed handle untouched';
+                is $wire, '', 'no bytes written after failure' if $output eq 'fh';
+                like $wire, qr{\AHTTP/1\.1 200 .*?\r\n\r\n8\r\nprogress\r\n\z}s,
+                    'only the first chunk went out' if $output eq 'inline';
+            }
+            $loop->remove($server);
+        };
+    }
 }
 done_testing;

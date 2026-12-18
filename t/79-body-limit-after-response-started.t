@@ -301,6 +301,7 @@ sub silent_app {
         my ($scope, $receive, $send) = @_;
         my $conn = watch($scope, $r);
         $r->{failure} = await read_until_limit($receive);
+        $r->{response_started} = $conn->response_started;
         $r->{reason} = $conn->disconnect_reason;
         $r->{detail} = $conn->disconnect_detail;
         $r->{returned} = 1;
@@ -570,7 +571,7 @@ subtest 'HTTP/1.1 http: chunk framing overhead alone crosses the limit' => sub {
 # ============================================================
 
 SKIP: {
-    skip 'HTTP/2 not available', 6 unless $have_h2;
+    skip 'HTTP/2 not available', 7 unless $have_h2;
 
     my (%r, @log);
     my ($conn, $stream_io, $sock, $server) = h2_conn(app => silent_app(\%r), log => \@log);
@@ -585,13 +586,18 @@ SKIP: {
     );
     $sock->syswrite($client->mem_send);
     h2_exchange($client, $sock, 20);
-    $client->submit_data($sid, ('X' x (2 * $LIMIT)), 0);
+    # Drain a full allowance through the first receive before the next DATA.
+    $client->submit_data($sid, ('X' x $LIMIT), 0);
+    $sock->syswrite($client->mem_send);
+    h2_exchange($client, $sock, 5);
+    $client->submit_data($sid, 'Y', 0);
     $sock->syswrite($client->mem_send);
     h2_exchange($client, $sock, 60);
 
     is($headers{':status'}, '413', 'h2 control: an overrun before any response is still a 413');
+    is($r{response_started}, 1, 'h2 control: the connection records the server-generated 413');
     is($r{reason}, 'body_too_large', 'h2 control: the object still reports body_too_large');
-    is($r{failure}, ['pagi.disconnected', $r{reason}], 'h2 control: the receive failed before response start');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'h2 control: the receive failed before the application responded');
     is($r{detail}, "request body exceeded $LIMIT bytes",
         'h2 control: the pre-response detail is unchanged');
     is(scalar(@log), 0, 'h2 control: the 413 path logs nothing, as before');
@@ -611,8 +617,9 @@ subtest 'HTTP/1.1 control: no response started -> 413' => sub {
     $pump->(40);
 
     like($$wire, qr{^HTTP/1\.1 413 }, 'an overrun before any response is still a 413');
+    is($r{response_started}, 1, 'the connection records the server-generated 413');
     is($r{reason}, 'body_too_large', 'the object still reports body_too_large');
-    is($r{failure}, ['pagi.disconnected', $r{reason}], 'the receive failed before response start');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'the receive failed before the application responded');
     is($r{detail}, "request body exceeded $LIMIT bytes",
         'the pre-response detail is unchanged');
     is(scalar(@log), 0, 'the 413 path logs nothing, as before');

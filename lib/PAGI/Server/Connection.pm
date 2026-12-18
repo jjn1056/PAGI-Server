@@ -1132,10 +1132,9 @@ sub _h2_on_body {
     }
 
     if (length($data) > 0) {
-        $stream->{body} .= $data;
-
-        # Enforce max_body_size (0 = unlimited)
-        if ($self->{max_body_size} && length($stream->{body}) > $self->{max_body_size}) {
+        # A receive empties the buffer, but the limit covers the entire upload.
+        if ($self->{max_body_size}
+                && ($stream->{body_bytes_read} += length $data) > $self->{max_body_size}) {
             # Which answer this overrun gets turns on one question the send
             # machine's own state already answers: has this scope started its
             # response? A 413 is a response, and a started response can never
@@ -1175,6 +1174,7 @@ sub _h2_on_body {
                     ],
                     body    => 'Payload Too Large',
                 );
+                $stream->{connection_state}->_mark_response_started if $stream->{connection_state};
                 @{ $stream->{access} }{qw(status size)} = (413, length 'Payload Too Large')
                     if $stream->{access};
             }
@@ -1222,6 +1222,7 @@ sub _h2_on_body {
             delete $self->{h2_streams}{$stream_id};
             return;
         }
+        $stream->{body} .= $data;
     }
 
     if ($eof) {
@@ -1412,11 +1413,18 @@ sub _ws_peer_close_pair {
     return ($ev->{code}, (defined $reason && length $reason) ? $reason : undef);
 }
 
-# A refusal this stream carried to completion -- the one ending that delivers
-# no WebSocket disconnect event.
+# Validation reserves the last refusal event before it can wait for drain.
+# Only a completed HTTP response replaces the WebSocket disconnect event.
 sub _h2_refusal_complete {
     my ($stream) = @_;
-    return (($stream->{seq_state} // '') eq 'refusal_complete') ? 1 : 0;
+    return ($stream->{seq_state} // '') eq 'refusal_complete'
+        && $stream->{connection_state} && $stream->{connection_state}->response_complete;
+}
+
+sub _h1_refusal_complete {
+    my ($self) = @_;
+    return ($self->{h1_seq} // '') eq 'refusal_complete'
+        && $self->{current_connection_state} && $self->{current_connection_state}->response_complete;
 }
 
 sub _ws_refusal_end_event { return { type => 'http.disconnect' } }
@@ -3611,9 +3619,7 @@ sub _h2_create_sse_send {
             # shared TCP buffer (meaningless across multiplexed h2 streams).
             if (($ss->{send_queue_bytes} // 0) >= $weak_self->{write_high_watermark}) {
                 await $weak_self->_h2_wait_for_stream_drain($stream_id);
-                return unless $weak_self;
-                return if $weak_self->{closed};
-                return unless $weak_self->{h2_streams}{$stream_id};
+                return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
             }
 
             my $sse_data = _format_sse_event($event);
@@ -5979,9 +5985,9 @@ sub _read_chunked_body {
     my ($self, $request, $type) = @_;
     my ($data, $consumed, $complete) = $self->{protocol}->parse_chunked_body($self->{buffer});
     if (ref($data) eq 'HASH' && $data->{error}) {
-        $self->_handle_disconnect('protocol_error', $data->{message} // 'Bad Request');
-        $self->_send_error_response($data->{error}, $data->{message} // 'Bad Request');
-        $self->_close;
+        my $detail = $data->{message} // 'Bad Request';
+        $self->_send_error_response($data->{error}, $detail);
+        $self->_handle_disconnect_and_close('protocol_error', detail => $detail);
         return;
     }
     return unless $consumed;
@@ -5997,8 +6003,7 @@ sub _read_chunked_body {
             $detail = "request body exceeded $self->{max_body_size} bytes";
             $self->_send_error_response(413, 'Payload Too Large');
         }
-        $self->_handle_disconnect('body_too_large', $detail);
-        $self->_close;
+        $self->_handle_disconnect_and_close('body_too_large', detail => $detail);
         return;
     }
     $request->{body_complete} = 1 if $complete;
@@ -6548,7 +6553,7 @@ sub _ws_disconnect_event {
 sub _scope_disconnect_event {
     my ($self) = @_;
     return unless ($self->{scope_kind} // '') eq 'websocket';
-    return if ($self->{h1_seq} // '') eq 'refusal_complete';
+    return if $self->_h1_refusal_complete;
     return $self->_ws_disconnect_event;
 }
 
@@ -7859,8 +7864,7 @@ async sub _handle_websocket_request {
         # max_requests over-count).
         return if $self->{ws_closing} || $self->{ws_peer_closed};
 
-        # Write access log entry (logs at connection close with total duration)
-        $self->_write_access_log;
+        # Teardown writes the access record once the outcome is known.
         $self->{server}->_on_request_complete if $self->{server};
 
         if (my $cs = $self->{current_connection_state}) {
@@ -7993,15 +7997,6 @@ sub _create_websocket_receive {
             \%cap, $weak_self->_ws_disconnect_event, $parked);
     };
 
-    # This scope's clean end, which on a websocket scope is a completed
-    # refusal: advance_websocket reaches 'refusal_complete' only when the
-    # refusal response finished, so no server-decided ending is ever mistaken
-    # for one.
-    my $refusal_over = sub {
-        return 0 unless $weak_self;
-        return (($weak_self->{h1_seq} // '') eq 'refusal_complete') ? 1 : 0;
-    };
-
     # The answer for a receive made after that clean end. It goes through the
     # same gate, so the cap counts it exactly like every other synthesized
     # answer.
@@ -8040,7 +8035,7 @@ sub _create_websocket_receive {
         # "Receiving after the scope's end"). The sse refusal answers the same
         # way, and so does the h2 side of both.
         return $scope_end->()
-            if $refusal_over->();
+            if $weak_self->_h1_refusal_complete;
 
         # $weak_self is known live here, so the fallback can report the
         # abnormal reason a server-initiated close recorded (idle timeout,
@@ -8078,7 +8073,7 @@ sub _create_websocket_receive {
                 # sent from another Future while this one waited. A refusal
                 # never accepts, so this loop is where such a call is parked,
                 # and the end is what it reports.
-                return await $scope_end->($parked) if $refusal_over->();
+                return await $scope_end->($parked) if $weak_self->_h1_refusal_complete;
 
                 $parked = 1;
                 await _park_receive($weak_self);

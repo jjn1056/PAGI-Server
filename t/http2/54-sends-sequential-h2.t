@@ -281,6 +281,28 @@ subtest 'a reset fails queued and late sends and preserves earlier successes' =>
     finish($h);
 };
 
+subtest 'a reset releases a blocked SSE send without queuing its event' => sub {
+    my $blocked;
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        await $send->({ type => 'sse.start' });
+        await $send->({ type => 'sse.send', data => 'x' x 1_000_000 });
+        $blocked = $send->({ type => 'sse.send', data => 'AFTER-RESET' });
+        await Future->wait_all($blocked);
+    };
+    my $h = h2_client(open_h2c($app));
+    request($h, accept => 'text/event-stream');
+    ok $blocked && !$blocked->is_ready, 'second event is waiting for drain';
+    my $stream = $h->{conn}{h2_streams}{1};
+    $h->{client}->submit_rst_stream(1, 8);
+    ok pump_until($h, 0, sub { $blocked && $blocked->is_ready }, 5), 'send settled';
+    is [$blocked && $blocked->is_failed ? ($blocked->failure)[1,2] : ()],
+        ['pagi.disconnected', 'client_closed'], 'send failed on reset';
+    unlike join('', @{$stream->{send_queue}}), qr/AFTER-RESET/,
+        'the second event never entered the closed stream queue';
+    finish($h);
+};
+
 subtest 'a queued burst crosses the watermarks once each way' => sub {
     my (@high, @drain, %seen);
     my $app = async sub {

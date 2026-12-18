@@ -256,6 +256,63 @@ my @SCOPES = qw(websocket sse);
 my $STATUS = 404;
 
 # ============================================================
+# A validated terminal body still waiting on backpressure has not
+# completed the HTTP refusal. Reads on either side of that send wait.
+# ============================================================
+
+for my $transport ('h1', $have_h2 ? 'h2' : ()) {
+    subtest "$transport WebSocket drop during a blocked refusal" => sub {
+        my ($state, $before, $body, $during, $after);
+        my $app = async sub {
+            my ($scope, $receive, $send) = @_;
+            await $receive->();  # websocket.connect
+            $state = $scope->{'pagi.connection'};
+            await $send->({ type => 'http.response.start', status => 403, headers => [] });
+            await $send->({ type => 'http.response.body', body => 'x' x 262144, more => 1 });
+            $before = $receive->();
+            $body = $send->({ type => 'http.response.body', body => 'last' });
+            $during = $receive->();
+            await Future->wait_all($before, $body, $during);
+            $after = $receive->();
+            await $after;
+        };
+
+        my ($server, $sock, $conn, $stream, $client, $sid);
+        if ($transport eq 'h1') {
+            $server = create_server($app);
+            ($sock) = h1_open($server->port, h1_request('websocket'));
+        } else {
+            ($conn, $stream, $sock, $server) = create_h2_connection(app => $app);
+            $client = create_client();
+            complete_h2_handshake($client, $sock);
+            $sid = h2_submit($client, $sock, 'websocket');
+            $sock->syswrite($client->mem_send);
+        }
+        for (1 .. 100) { last if $during; $loop->loop_once(0.01) }
+        ok $body && !$body->is_ready && !$state->response_complete, 'terminal body blocked';
+        ok $during && !$before->is_ready && !$during->is_ready, 'both reads pending';
+        if ($client) {
+            $client->submit_rst_stream($sid, 8);
+            $sock->syswrite($client->mem_send);
+        } else {
+            shutdown($sock, 1) or die $!;
+        }
+        for (1 .. 100) { last if $after && $after->is_ready; $loop->loop_once(0.01) }
+        is [$body && $body->is_failed ? ($body->failure)[1,2] : ()],
+            ['pagi.disconnected', 'client_closed'], 'blocked refusal failed';
+        for my $read ($before, $during, $after) {
+            is $read && $read->is_done ? $read->get : undef,
+                { type => 'websocket.disconnect', code => 1006, reason => 'client_closed' },
+                'each read reports the WebSocket drop';
+        }
+        close $sock;
+        $stream->close_now if $stream;
+        $server->shutdown->get;
+        $loop->remove($server);
+    };
+}
+
+# ============================================================
 # (a) complete-body refusal: identical on the wire to an http response
 # ============================================================
 
