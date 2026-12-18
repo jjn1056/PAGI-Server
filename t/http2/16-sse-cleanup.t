@@ -471,7 +471,7 @@ subtest 'max_body_size 413 with SSE app parked on receive() before any send: no 
     local $SIG{__WARN__} = sub { push @app_warnings, $_[0] };
 
     # Poll (bounded) until the app is dispatched and parked on receive()
-    # (body_pending armed but not yet resolved).
+    # (receive_pending armed but not yet resolved).
     my $dispatched = 0;
     for (1..20) {
         $loop->loop_once(0.1);
@@ -481,7 +481,7 @@ subtest 'max_body_size 413 with SSE app parked on receive() before any send: no 
         my $out = $client->mem_send;
         $client_sock->syswrite($out) if length($out);
         my $ss = $conn->{h2_streams}{$stream_id};
-        if ($ss && $ss->{body_pending} && !$ss->{body_pending}->is_ready) {
+        if ($ss && $ss->{receive_pending} && @{$ss->{receive_pending}}) {
             $dispatched = 1;
             last;
         }

@@ -481,7 +481,7 @@ subtest 'send() after RST_STREAM fails before submit_response reaches nghttp2' =
         my $out = $client->mem_send;
         $client_sock->syswrite($out) if length($out);
         my $ss = $conn->{h2_streams}{$stream_id};
-        if ($ss && $ss->{body_pending} && !$ss->{body_pending}->is_ready) {
+        if ($ss && $ss->{receive_pending} && @{$ss->{receive_pending}}) {
             $dispatched = 1;
             last;
         }

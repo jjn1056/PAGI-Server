@@ -40,9 +40,7 @@ subtest 'repeated receives preserve body position and wake for new data' => sub 
     my $future = $receive->();
     ok(!$future->is_ready, 'next call waits for the remaining body');
     $conn->{buffer} = 'tail';
-    my $pending = $conn->{receive_pending};
-    $conn->{receive_pending} = undef;
-    $pending->done;
+    $conn->_wake_receive_pending;
     is($future->get, { type => 'http.request', body => 'tail', more => 0 },
         'resumed call reads only remaining bytes');
     my $after = $receive->();
@@ -92,5 +90,31 @@ for my $kind (qw(http sse)) {
             if $late->is_failed;
     };
 }
+
+for my $body_complete (0, 1) {
+    subtest "a dying callback cannot strand another receive (EOF=$body_complete)" => sub {
+        my $conn = PAGI::Server::Connection->new;
+        my $state = $conn->{current_connection_state} = PAGI::Server::ConnectionState->new(connection => $conn);
+        my $read = $conn->_create_receive({content_length => 3, body_complete => $body_complete});
+        my @waiting = map { $read->() } 1 .. 3;
+        $waiting[0]->on_fail(sub { die "receive observer died\n" });
+        $state->_mark_disconnected('client_closed');
+        $conn->_wake_receive_pending;
+        is [map { $_->state } @waiting], [qw(failed failed failed)];
+    };
+}
+
+subtest 'retired reads release their place while a live reader can repark' => sub {
+    my $conn = PAGI::Server::Connection->new;
+    my $receive = $conn->_create_receive({ content_length => 4 });
+    my $waiting = $receive->();
+    $receive->()->cancel for 1 .. 100;
+    is scalar @{$conn->{receive_pending}}, 1, 'only one live reader';
+    $conn->_wake_receive_pending;
+    ok !$waiting->is_ready, 'no input yet';
+    $conn->{buffer} = 'data';
+    $conn->_wake_receive_pending;
+    is $waiting->get->{body}, 'data', 'next wake still reaches that reader';
+};
 
 done_testing;

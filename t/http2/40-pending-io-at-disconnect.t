@@ -275,7 +275,8 @@ subtest 'RST_STREAM fails a pending receive' => sub {
         }
         $obs{request_drained} = 1;
 
-        my $next = $receive->();
+        my ($first, $next) = ($receive->(), $receive->());
+        $first->on_fail(sub { die "receive observer died\n" });
         await Future->wait_all($next);
         $obs{failure} = [($next->failure)[1,2]] if $next->is_failed;
         $obs{app_completed} = 1;
@@ -448,5 +449,36 @@ for my $more (0, 1) {
         };
     }
 }
+
+subtest 'a watermark callback can abort before the next filehandle read' => sub {
+    my ($at_abort, $after, $failure);
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        my $bytes = 'x' x 512_000;
+        open my $fh, '<', \$bytes or die $!;
+        my $state = $scope->{'pagi.connection'};
+        $scope->{'pagi.transport'}->on_high_water(sub {
+            $at_abort = tell $fh;
+            $state->abort('water');
+        });
+        await $send->({type => 'http.response.start', status => 200, headers => []});
+        my $body = $send->({type => 'http.response.body', fh => $fh});
+        await Future->wait_all($body);
+        $after = tell $fh;
+        $failure = [($body->failure)[1,2]] if $body->is_failed;
+    };
+    my ($conn, $stream, $sock, $server) = create_h2_connection(app => $app);
+    my $client = create_client();
+    complete_h2_handshake($client, $sock);
+    $client->submit_request(method => 'GET', path => '/', scheme => 'https', authority => 'localhost');
+    $sock->syswrite($client->mem_send);
+    ok pump_until(sub { defined $after }, 2);
+    ok $at_abort && $at_abort < 512_000, 'aborted partway through';
+    is $after, $at_abort, 'no extra chunk consumed';
+    is $failure, ['pagi.disconnected', 'app_abort'];
+    $stream->close_now;
+    $server->shutdown->get;
+    eval { $loop->remove($server) };
+};
 
 done_testing;

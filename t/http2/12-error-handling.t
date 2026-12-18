@@ -214,7 +214,7 @@ subtest 'h2_streams and h2_session cleaned up on connection close' => sub {
 };
 
 # ============================================================
-# body_pending Futures resolved on connection close
+# receive_pending Futures resolved on connection close
 # ============================================================
 subtest 'pending body Futures resolved on connection close' => sub {
     my ($read, $failure);
@@ -241,7 +241,7 @@ subtest 'pending body Futures resolved on connection close' => sub {
     );
     $client_sock->syswrite($client->mem_send);
     exchange_frames($client, $client_sock, 10, sub { $read });
-    my $body_future = $conn->{h2_streams}{$sid}{body_pending};
+    my ($body_future) = @{$conn->{h2_streams}{$sid}{receive_pending}};
     ok($read && !$read->is_ready, 'app parked on its first receive');
     ok($body_future && !$body_future->is_ready, 'internal wakeup is pending');
 
@@ -502,7 +502,7 @@ subtest 'content-length exceeding max_body_size rejected early with 413' => sub 
 };
 
 # ============================================================
-# Mark the scope before waking body_pending and reclaiming the stream.
+# Mark the scope before waking receive_pending and reclaiming the stream.
 # ============================================================
 subtest 'max_body_size 413 overrun fails the pending receive with body_too_large' => sub {
     my ($receive_resolved, $read_failure, $disconnect_reason, $cs);
@@ -550,7 +550,7 @@ subtest 'max_body_size 413 overrun fails the pending receive with body_too_large
     local $SIG{__WARN__} = sub { push @app_warnings, $_[0] };
 
     # Poll (bounded) until the app is dispatched and parked on receive()
-    # (body_pending armed but not yet resolved), so the overrun below is
+    # (receive_pending armed but not yet resolved), so the overrun below is
     # guaranteed to land on a PENDING receive, not a not-yet-dispatched one.
     my $dispatched = 0;
     for (1..20) {
@@ -561,7 +561,7 @@ subtest 'max_body_size 413 overrun fails the pending receive with body_too_large
         my $out = $client->mem_send;
         $client_sock->syswrite($out) if length($out);
         my $ss = $conn->{h2_streams}{$stream_id};
-        if ($ss && $ss->{body_pending} && !$ss->{body_pending}->is_ready) {
+        if ($ss && $ss->{receive_pending} && @{$ss->{receive_pending}}) {
             $dispatched = 1;
             last;
         }
@@ -673,7 +673,7 @@ subtest 'send() after 413 overrun fails without a second submit_response' => sub
         my $out = $client->mem_send;
         $client_sock->syswrite($out) if length($out);
         my $ss = $conn->{h2_streams}{$stream_id};
-        if ($ss && $ss->{body_pending} && !$ss->{body_pending}->is_ready) {
+        if ($ss && $ss->{receive_pending} && @{$ss->{receive_pending}}) {
             $dispatched = 1;
             last;
         }

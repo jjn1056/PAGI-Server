@@ -662,7 +662,7 @@ sub _restart_idle_timer {
 # request's turn alone.
 sub _wait_for_body {
     my ($self) = @_;
-    my $view = $self->{receive_pending}->without_cancel;
+    my $view = _park_receive($self);
     my $body_waits = $self->{_body_waits} //= {};
     $self->_client_turn unless %$body_waits;
     my $id = ++$self->{_body_wait_id};
@@ -1048,7 +1048,6 @@ sub _h2_on_request {
         has_body  => $has_body,
         body      => '',
         body_complete => !$has_body,
-        body_pending  => undef,   # Future for body availability
         receive_queue => [],
         response_started => 0,
         seq_state => ($is_websocket ? 'connecting' : 'initial'),
@@ -1217,7 +1216,7 @@ sub _h2_on_body {
             if ($stream->{is_websocket}) {
                 $self->_h2_ws_enqueue_disconnect($stream, 1006, 'body_too_large');
             } else {
-                $self->_h2_wake_pending($stream);
+                $self->_wake_receive_pending($stream);
             }
 
             delete $self->{h2_streams}{$stream_id};
@@ -1229,16 +1228,7 @@ sub _h2_on_body {
         $stream->{body_complete} = 1;
     }
 
-    $self->_h2_wake_pending($stream);
-}
-
-sub _h2_wake_pending {
-    my ($self, $stream) = @_;
-    if ($stream->{body_pending} && !$stream->{body_pending}->is_ready) {
-        my $f = $stream->{body_pending};
-        $stream->{body_pending} = undef;
-        _wake_io_waiters($self, [$f], 'receive');
-    }
+    $self->_wake_receive_pending($stream);
 }
 
 # End a websocket stream from the server side: record, mark, enqueue, wake,
@@ -1277,7 +1267,7 @@ sub _h2_end_sse_stream {
     $self->_record_end($stream, %end);
     $stream->{connection_state}->_mark_disconnected($self->_end_reason($stream), $self->_end_detail($stream))
         if $stream->{connection_state};
-    $self->_h2_wake_pending($stream);
+    $self->_wake_receive_pending($stream);
     return;
 }
 
@@ -1305,7 +1295,7 @@ sub _h2_ws_enqueue_disconnect {
         reason => $reason,
     };
     push @{$stream->{receive_queue}}, { %{ $stream->{ws_disconnect_event} } };
-    $self->_h2_wake_pending($stream);
+    $self->_wake_receive_pending($stream);
 }
 
 # The application completed the handshake: it sent websocket.accept. The send
@@ -1455,7 +1445,7 @@ sub _h2_end_scope_output {
             if $stream->{is_websocket} && !defined $conn->close_code;
         $conn->_mark_complete;
     }
-    $self->_h2_wake_pending($stream);
+    $self->_wake_receive_pending($stream);
     return;
 }
 
@@ -1471,17 +1461,27 @@ sub _h1_end_scope_output {
     return;
 }
 
-# Wake a receive() parked on this HTTP/1.1 connection. The h2 twin is
-# _h2_wake_pending; both are called only after the connection object has been
-# driven to its terminal state (see _h2_end_scope_output for why).
+# One wakeup per reader. If a callback on a public receive dies, Future
+# may stop dispatching callbacks on that Future. Other reads still wake.
+sub _park_receive {
+    my ($owner) = @_;
+    my $read = Future->new;
+    my $pending = $owner->{receive_pending} //= [];
+    push @$pending, $read;
+    weaken($pending);
+    my $id = refaddr($read);
+    $read->on_cancel(sub {
+        @$pending = grep { refaddr($_) != $id } @$pending if $pending;
+    });
+    return $read;
+}
+
+# Detach the list first. A resumed reader may immediately park again.
 sub _wake_receive_pending {
-    my ($self) = @_;
-    if ($self->{receive_pending} && !$self->{receive_pending}->is_ready) {
-        my $f = $self->{receive_pending};
-        $self->{receive_pending} = undef;
-        _wake_io_waiters($self, [$f], 'receive');
-    }
-    return;
+    my ($self, $owner) = @_;
+    $owner //= $self;
+    my $pending = delete $owner->{receive_pending} or return;
+    _wake_io_waiters($self, $pending, 'receive');
 }
 
 # One access record for an HTTP/2 stream, from its request pseudo-headers and
@@ -1612,7 +1612,7 @@ sub _h2_on_close {
     $self->_h2_log_stream($stream);
     $self->_h2_end_ws_stream($stream)
         if $stream->{is_websocket} && !_h2_refusal_complete($stream);
-    $self->_h2_wake_pending($stream);
+    $self->_wake_receive_pending($stream);
 
     # Release any producer blocked on this stream's backpressure drain — the
     # stream is closing, so it must not hang waiting for a queue that will
@@ -2008,7 +2008,7 @@ sub _h2_incomplete_scope_end {
 # instant it runs but defers deleting the h2_streams entry one loop turn so
 # pending futures can resolve; in that window the entry exists but the stream
 # is gone, and any call into nghttp2 for it must be skipped. Entry-existence
-# alone is not the fact: waking a receive() parked on body_pending can resume
+# alone is not the fact: waking a receive() parked on the stream can resume
 # an application synchronously from inside _h2_on_close, so an app can reach
 # a liveness test before the deferred delete has run.
 sub _h2_stream_alive {
@@ -2191,9 +2191,8 @@ sub _h2_create_receive {
                 $ss->{body} = '';
                 return { type => "$kind.request", body => $body, more => $more };
             }
-            $ss->{body_pending} //= Future->new;
             $parked = 1;
-            await $ss->{body_pending}->without_cancel;
+            await _park_receive($ss);
         }
         return await _request_end($weak_self, $state, \%cap, $parked);
     };
@@ -2394,8 +2393,13 @@ sub _h2_create_send {
         }
         $weak_self->_h2_enqueue($ss, $chunk) if length $chunk;
         $weak_self->_h2_notify_transport_write($ss);
+        # A high-water callback may abort synchronously, before nghttp2
+        # has delivered the close. Stop here while we still own the chunk.
+        die $STREAM_GONE unless $weak_self && $weak_self->_h2_stream_alive($stream_id)
+            && $ss->{connection_state}->is_connected;
         $weak_self->{h2_session}->resume_stream($stream_id);
         $weak_self->_h2_write_pending;
+        die $STREAM_GONE unless $ss->{connection_state}->is_connected;
         return;
     };
 
@@ -3008,11 +3012,8 @@ sub _h2_create_websocket_receive {
                     if !$weak_self->_h2_stream_alive($stream_id)
                     || $ss->{ws_disconnect_delivered};
 
-                if (!$ss->{body_pending}) {
-                    $ss->{body_pending} = Future->new;
-                }
                 $parked = 1;
-                await $ss->{body_pending}->without_cancel;
+                await _park_receive($ss);
 
                 $ss = $weak_self->{h2_streams}{$stream_id};
                 # A clean end is answered at the top of this loop, which never
@@ -3965,7 +3966,7 @@ sub _h2_process_ws_frames {
         }
     }
 
-    $self->_h2_wake_pending($stream);
+    $self->_wake_receive_pending($stream);
 }
 
 # Send a Close frame with END_STREAM on one h2 WebSocket stream. The WS
@@ -5941,9 +5942,8 @@ async sub _receive_http_body {
             if !$self || $self->{closed} || ($state && !$state->is_connected);
 
         if ($request->{body_complete}) {
-            $self->{receive_pending} //= Future->new;
             $parked = 1;
-            await $self->{receive_pending}->without_cancel;
+            await _park_receive($self);
             next;
         }
 
@@ -5969,7 +5969,6 @@ async sub _receive_http_body {
             return $event if $event;
             return await _request_end($self, $state, $cap, $parked) if $self->{closed};
         }
-        $self->{receive_pending} //= Future->new;
         $parked = 1;
         await $self->_wait_for_body;
     }
@@ -6830,7 +6829,7 @@ sub _close {
             }
 
             $stream->{h2_closed} = 1;   # liveness for the dispatch wrapper
-            $self->_h2_wake_pending($stream);
+            $self->_wake_receive_pending($stream);
             # Release producers blocked on per-stream backpressure so they
             # don't hang on a connection that is going away.
             $self->_h2_resolve_stream_drain_waiters($stream);
@@ -8081,12 +8080,8 @@ sub _create_websocket_receive {
                 # and the end is what it reports.
                 return await $scope_end->($parked) if $refusal_over->();
 
-                if (!$weak_self->{receive_pending}) {
-                    $weak_self->{receive_pending} = Future->new;
-                }
                 $parked = 1;
-                await $weak_self->{receive_pending}->without_cancel;
-                $weak_self->{receive_pending} = undef;
+                await _park_receive($weak_self);
 
                 if (@{$weak_self->{receive_queue}}) {
                     return shift @{$weak_self->{receive_queue}};
@@ -8107,12 +8102,8 @@ sub _create_websocket_receive {
                     return await $disconnect->($parked);
                 }
 
-                if (!$weak_self->{receive_pending}) {
-                    $weak_self->{receive_pending} = Future->new;
-                }
                 $parked = 1;
-                await $weak_self->{receive_pending}->without_cancel;
-                $weak_self->{receive_pending} = undef;
+                await _park_receive($weak_self);
             }
         })->();
 
@@ -8279,13 +8270,8 @@ sub _create_websocket_send {
             $weak_self->{response_status} = 101;  # Track for access logging
 
             # Notify any waiting receive
-            if ($weak_self->{receive_pending} && !$weak_self->{receive_pending}->is_ready) {
-                my $f = $weak_self->{receive_pending};
-                $weak_self->{receive_pending} = undef;
-                $f->done;
-            }
+            $weak_self->_wake_receive_pending;
 
-            # Process any data that arrived before accept
             if (length($weak_self->{buffer}) > 0) {
                 $weak_self->_process_websocket_frames;
             }
@@ -8666,12 +8652,7 @@ sub _process_websocket_frames {
         }
     }
 
-    # Notify any waiting receive
-    if ($self->{receive_pending} && !$self->{receive_pending}->is_ready && @{$self->{receive_queue}}) {
-        my $f = $self->{receive_pending};
-        $self->{receive_pending} = undef;
-        _wake_io_waiters($self, [$f], 'receive');
-    }
+    $self->_wake_receive_pending if @{$self->{receive_queue}};
 
     # Server-owned WebSocket transport close (RFC 6455 7.1.1): a completed
     # closing handshake this pass flagged now closes the transport, once the

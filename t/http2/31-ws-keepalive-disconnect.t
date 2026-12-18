@@ -1359,14 +1359,14 @@ subtest 'max_body_size 413 overrun on a pre-accept ws stream wakes pending recei
     my $ws_stream_id = open_ws_stream($client, $client_sock);
 
     # Poll (bounded) until the app has consumed websocket.connect and is
-    # parked on its second, pre-accept receive() (body_pending armed but not
+    # parked on its second, pre-accept receive() (receive_pending armed but not
     # yet resolved), so the overrun below is guaranteed to land on a
     # PENDING receive, not one the app hasn't reached yet.
     my $dispatched = 0;
     for (1..20) {
         exchange_frames($client, $client_sock, 1);
         my $ss = $conn->{h2_streams}{$ws_stream_id};
-        if ($connect_event && $ss && $ss->{body_pending} && !$ss->{body_pending}->is_ready) {
+        if ($connect_event && $ss && $ss->{receive_pending} && @{$ss->{receive_pending}}) {
             $dispatched = 1;
             last;
         }

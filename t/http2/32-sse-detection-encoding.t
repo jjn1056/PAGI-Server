@@ -423,7 +423,7 @@ subtest 'h2 POST-SSE: body delivered complete with truthful more when END_STREAM
 
     # Let the server dispatch the stream and reach the app's first
     # receive() call. Nothing else is queued to send, so with the fix that
-    # call must now be blocked awaiting body_pending -- not yet returned.
+    # call must now be blocked awaiting receive_pending -- not yet returned.
     exchange_frames($client, $client_sock, 10);
     ok(!defined $received_body, 'first receive() has not returned yet -- still awaiting the full body')
         or diag "received_body so far: " . (defined $received_body ? $received_body : '(undef)');
