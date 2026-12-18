@@ -261,10 +261,10 @@ subtest 'RST_STREAM settles a parked send; cleanup still runs' => sub {
 };
 
 # ============================================================
-# RST_STREAM resolves a pending receive with http.disconnect
+# RST_STREAM fails a pending receive
 # ============================================================
 
-subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
+subtest 'RST_STREAM fails a pending receive' => sub {
     my %obs;
 
     my $app = async sub {
@@ -280,8 +280,9 @@ subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
         }
         $obs{request_drained} = 1;
 
-        my $next = await $receive->();
-        $obs{next_type}     = $next->{type};
+        my $next = $receive->();
+        await Future->wait_all($next);
+        $obs{failure} = [($next->failure)[1,2]] if $next->is_failed;
         $obs{app_completed} = 1;
         return;
     };
@@ -307,7 +308,7 @@ subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after RST_STREAM (pending receive did not hang)');
-    is($obs{next_type}, 'http.disconnect', 'pending receive resolved with http.disconnect');
+    is($obs{failure}, ['pagi.disconnected', 'client_closed'], 'pending receive reports the reset');
 
     $server->shutdown->get;
     eval { $loop->remove($server) };
@@ -328,7 +329,7 @@ subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
 # One connection, one sse stream and one websocket stream, both parked on
 # receive, then the connection dies with a read error.
 
-subtest 'connection-level teardown: sse and websocket events agree with their objects' => sub {
+subtest 'connection-level teardown: SSE failure and WebSocket event agree with their scopes' => sub {
     my %obs;
 
     my $app = async sub {
@@ -346,7 +347,9 @@ subtest 'connection-level teardown: sse and websocket events agree with their ob
         }
         $obs{"${kind}_started"} = 1;
 
-        my $ev = await $receive->();                 # parks until the connection dies
+        my $read = $receive->();
+        await Future->wait_all($read);
+        my $ev = $read->is_failed ? [($read->failure)[1,2]] : $read->get;
         $obs{"${kind}_event"}  = $ev;
         # State Transition Order: steps 1-4 precede step 5, so reading the
         # object here is race-free by construction.
@@ -379,9 +382,7 @@ subtest 'connection-level teardown: sse and websocket events agree with their ob
     ok(pump_until(sub { $obs{sse_done} && $obs{websocket_done} }, 10),
         'both parked receives settled');
 
-    is($obs{sse_event}{type}, 'sse.disconnect', 'sse scope got sse.disconnect');
-    is($obs{sse_event}{reason}, $obs{sse_reason},
-        'sse event reason equals the object disconnect_reason');
+    is($obs{sse_event}, ['pagi.disconnected', $obs{sse_reason}], 'SSE failure carries the recorded reason');
     isnt($obs{sse_reason}, 'client_closed',
         'and it is the real teardown reason, not the client_closed default');
 

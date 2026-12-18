@@ -508,12 +508,7 @@ sub start {
                     return;
                 }
 
-                # If we're waiting for body data, notify the receive handler
-                if ($weak_self->{receive_pending} && !$weak_self->{receive_pending}->is_ready) {
-                    my $f = $weak_self->{receive_pending};
-                    $weak_self->{receive_pending} = undef;
-                    $f->done;
-                }
+                $weak_self->_wake_receive_pending;
 
                 $weak_self->_try_handle_request;
             };
@@ -1192,6 +1187,8 @@ sub _h2_on_body {
             # an absent one, per the post-close contract (design §6.2 / §21
             # item 1), mirroring _h2_on_close's own marker.
             $self->_h2_mark_stream_closed($stream);
+            $stream->{connection_state}->_mark_disconnected('body_too_large', $detail)
+                if $stream->{connection_state};
             # No flush here — _h2_process_data flushes after feed() returns
             $self->_h2_resolve_stream_drain_waiters($stream);
             $self->_h2_resolve_stream_trailer_wait($stream);
@@ -1216,49 +1213,11 @@ sub _h2_on_body {
                 $self->_h2_stop_sse_idle_timer($stream);
             }
 
-            # Unblock a pending receive() instead of leaving it hanging
-            # forever: mark the body complete, queue this scope's disconnect
-            # event, drive connection_state (every scope type attaches one,
-            # since B2), then wake body_pending. Order matters: the queued
-            # event must land BEFORE the wake so a parked receive() sees it
-            # (both h2 receive closures check the queue first on resume),
-            # the $cs mark below must land BEFORE the wake too (Www.pod
-            # "State Transition Order": steps 1-4 precede step 5), and all
-            # of this must happen BEFORE the delete below, after which the
-            # stream state is unreachable.
-            $stream->{body_complete} = 1;
-            if ($stream->{is_sse}) {
-                push @{$stream->{receive_queue}}, {
-                    type   => 'sse.disconnect',
-                    reason => 'body_too_large',
-                };
-            } elsif ($stream->{is_websocket}) {
-                # An accepted ws stream returns early at the top of this sub
-                # (the accepted-handshake guard above), so is_websocket true here
-                # always means pre-accept. Deliver the scope's single
-                # websocket.disconnect (Www.pod "Disconnect - receive
-                # event": server-detected abnormal close is code 1006 plus
-                # the matching Standard Disconnect Reasons token, and
-                # body_too_large is one). Pushed directly rather than
-                # through _h2_ws_enqueue_disconnect: that helper also calls
-                # _h2_wake_pending, and the wake for this stream happens
-                # once, further down, after every release (h2_closed is
-                # already set above, so a resumed producer sees a dead
-                # stream). Still honor the single-delivery contract so a
-                # later delivery attempt for this (about-to-be-deleted)
-                # stream is a no-op.
-                $stream->{ws_disconnect_delivered}++;
-                push @{$stream->{receive_queue}}, {
-                    type   => 'websocket.disconnect',
-                    code   => 1006,
-                    reason => 'body_too_large',
-                };
+            if ($stream->{is_websocket}) {
+                $self->_h2_ws_enqueue_disconnect($stream, 1006, 'body_too_large');
             } else {
-                push @{$stream->{receive_queue}}, { type => 'http.disconnect' };
+                $self->_h2_wake_pending($stream);
             }
-            $stream->{connection_state}->_mark_disconnected('body_too_large', $detail)
-                if $stream->{connection_state};
-            $self->_h2_wake_pending($stream);
 
             delete $self->{h2_streams}{$stream_id};
             return;
@@ -1312,16 +1271,11 @@ sub _h2_end_ws_stream {
     return;
 }
 
-# The sse twin: record, mark, enqueue sse.disconnect, wake, in that same
-# order. PAGI delivers exactly one sse.disconnect per scope, so the
-# single-delivery latch lives here.
 sub _h2_end_sse_stream {
     my ($self, $stream, %end) = @_;
     $self->_record_end($stream, %end);
     $stream->{connection_state}->_mark_disconnected($self->_end_reason($stream), $self->_end_detail($stream))
         if $stream->{connection_state};
-    push @{$stream->{receive_queue}}, { type => 'sse.disconnect', reason => $self->_end_reason($stream) }
-        unless $stream->{sse_disconnect_delivered}++;
     $self->_h2_wake_pending($stream);
     return;
 }
@@ -1468,31 +1422,14 @@ sub _ws_peer_close_pair {
 }
 
 # A refusal this stream carried to completion -- the one ending that delivers
-# no disconnect event at all (Www.pod "Disconnect - receive event"). See
-# _h2_scope_end_event, which is where that fact is turned into an answer.
+# no WebSocket disconnect event.
 sub _h2_refusal_complete {
     my ($stream) = @_;
     return (($stream->{seq_state} // '') eq 'refusal_complete') ? 1 : 0;
 }
 
-# What a receive reports once the scope has ended cleanly by the application's
-# own act (Www.pod "Receiving after the scope's end"). The sse event carries
-# NO reason key -- the object was marked complete with no reason, and an
-# absent key is the only encoding that agrees with it -- and a refused
-# WebSocket handshake reports http.disconnect, the event belonging to the HTTP
-# exchange that refusal was.
-sub _sse_scope_end_event  { return { type => 'sse.disconnect' } }
 sub _ws_refusal_end_event { return { type => 'http.disconnect' } }
 
-# SSE and WebSocket have their own end events. HTTP reads the request's
-# connection state directly, since its final send can still be queued.
-sub _h2_scope_end_event {
-    my ($stream) = @_;
-    return _h2_refusal_complete($stream) ? _ws_refusal_end_event() : undef
-        if $stream->{is_websocket};
-    return PAGI::Server::EventValidator::scope_send_clean('sse', $stream->{seq_state})
-        ? _sse_scope_end_event() : undef;
-}
 
 # This scope's output has reached its clean terminal event, while the
 # application is still running: mark the connection object complete, then hand
@@ -1663,25 +1600,10 @@ sub _h2_on_close {
         }
     }
 
-    # Mark body complete to unblock any pending receive
-    $stream->{body_complete} = 1;
-
-    # Enqueue disconnect event. A scope that completed a refusal delivers
-    # none on either protocol (_h2_refusal_complete): it ended cleanly, and
-    # the stream closing afterwards does not un-end it.
-    if ($stream->{is_websocket}) {
-        # The WebSocket scope ends here: _h2_end_ws_stream delivers its one
-        # websocket.disconnect -- the peer's kept Close for a completed
-        # handshake, otherwise one built from the ending record -- after the
-        # mark above drove the object terminal. A scope that already
-        # delivered its event (a server-decided end) gets nothing more.
-        $self->_h2_end_ws_stream($stream) unless _h2_refusal_complete($stream);
-    } elsif ($stream->{is_sse}) {
-        $self->_h2_end_sse_stream($stream) unless _h2_refusal_complete($stream);
-    } else {
-        push @{$stream->{receive_queue}}, { type => 'http.disconnect' };
-    }
-
+    # HTTP and SSE readers observe the scope directly. A WebSocket
+    # reader also needs the peer's Close code and reason.
+    $self->_h2_end_ws_stream($stream)
+        if $stream->{is_websocket} && !_h2_refusal_complete($stream);
     $self->_h2_wake_pending($stream);
 
     # Release any producer blocked on this stream's backpressure drain — the
@@ -1738,7 +1660,7 @@ sub _h2_dispatch_stream {
         $send    = $self->_h2_create_websocket_send($stream_id, $stream_state);
     } elsif ($stream_state->{is_sse}) {
         $scope   = $self->_h2_create_sse_scope($stream_id, $stream_state);
-        $receive = $self->_h2_create_sse_receive($stream_id, $stream_state);
+        $receive = $self->_h2_create_receive($stream_id, $stream_state);
         $send    = $self->_h2_create_sse_send($stream_id, $stream_state);
     } else {
         $scope   = $self->_h2_create_scope($stream_id, $stream_state);
@@ -2232,134 +2154,42 @@ sub _h2_create_scope {
     };
 }
 
+# The scope outlives the socket or HTTP/2 stream. Only a clean end
+# re-delivers an event and counts against max_disconnect_receives.
+sub _request_end {
+    my ($self, $state, $cap, $parked) = @_;
+    my $reason = $state && $state->disconnect_reason;
+    return Future->fail("Scope ended: $reason\n", 'pagi.disconnected', $reason)
+        if defined $reason;
+    my $event = { type => "$cap->{scope}.disconnect" };
+    return Future->done($event) unless $self;
+    return $self->_disconnect_receive_future($cap, $event, $parked);
+}
+
 sub _h2_create_receive {
-    my ($self, $stream_id, $stream_state) = @_;
-
+    my ($self, $stream_id, $stream) = @_;
+    my $kind = $stream->{is_sse} ? 'sse' : 'http';
+    my %cap = (scope => $kind, transport => "HTTP/2 stream $stream_id", count => 0);
+    my $state = $stream->{connection_state};
     weaken(my $weak_self = $self);
-
-    # This scope's cap record and its gate (see _disconnect_receive_future),
-    # closure-local so it outlives the h2_streams entry.
-    my %cap = (scope => 'http', transport => "HTTP/2 stream $stream_id", count => 0);
-    my $disconnect = sub {
-        my ($parked) = @_;
-        return Future->done({ type => 'http.disconnect' }) unless $weak_self;
-        return $weak_self->_disconnect_receive_future(
-            \%cap, { type => 'http.disconnect' }, $parked);
-    };
-
-    # A clean end and a reset both report http.disconnect. A reset also
-    # sets body_complete to wake readers. Once one reader takes the queued
-    # disconnect, the others must still see the close before reading the body.
-    my $connection = $stream_state->{connection_state};
-    my $scope_ended = sub { $stream_state->{h2_closed} || $connection->response_complete };
-
-    return sub {
-        return Future->done({ type => 'http.disconnect' }) unless $weak_self;
-        return $disconnect->() if $weak_self->{closed};
-
-        my $ss = $weak_self->{h2_streams}{$stream_id};
-        return $disconnect->() unless $ss;
-
-        my $future = (async sub {
-            return { type => 'http.disconnect' } unless $weak_self;
-
-            # True once this call has waited: the answer it then gets is a
-            # delivery of the scope's terminal state, not a repeat request
-            # for it, so the cap does not count it.
-            my $parked = 0;
-
+    return async sub {
+        my $parked = 0;
+        while ($state->is_connected && $weak_self && $weak_self->_h2_stream_alive($stream_id)) {
             my $ss = $weak_self->{h2_streams}{$stream_id};
-            return await $disconnect->($parked) unless $ss;
-
-            # Check queue first
-            if (@{$ss->{receive_queue}}) {
-                return shift @{$ss->{receive_queue}};
-            }
-
-            # The scope has ended: report the end, not the request body, read
-            # or not (Www.pod "Receiving after the scope's end"). Asked AFTER
-            # the queue, because the stream closing behind the terminal event
-            # queues this scope's own http.disconnect and handing that one over
-            # is a delivery -- the cap counts only what the server has to
-            # invent (t/75 pins the free first delivery).
-            return await $disconnect->($parked) if $scope_ended->();
-
-            # If body is already complete, return the final body event --
-            # once. A receive called after the terminal event parks in the
-            # wait loop below until the stream ends, matching h1's
-            # post-request receive contract (stream close queues
-            # http.disconnect and wakes body_pending). Same one-shot
-            # discipline as the SSE closure's sse_request_sent.
-            if ($ss->{body_complete} && !$ss->{final_request_delivered}) {
-                $ss->{final_request_delivered} = 1;
-                my $body = $ss->{body};
-                $ss->{body} = '';
-                return {
-                    type => 'http.request',
-                    body => $body,
-                    more => 0,
-                };
-            }
-
-            while (1) {
-                # The scope ended under this call: answered from another
-                # Future while this one waited for the rest of a request body.
-                return await $disconnect->($parked) if $scope_ended->();
-
-                # This stream's close handler has already run. Its h2_streams
-                # entry is still here -- dropped one turn later so pending
-                # futures can resolve -- but nothing will ever wake
-                # body_pending again, so parking would strand this call on a
-                # Future that drop then orphans, and Spec.pod "Cancellation
-                # and Disconnects" forbids leaving a receive unresolved once
-                # the disconnect is known. The connection-close sweep leaves
-                # body_pending READY rather than undef, so without this the
-                # loop below re-awaits a resolved Future and spins.
-                return await $disconnect->($parked)
-                    unless $weak_self->_h2_stream_alive($stream_id);
-
-                # Wait for body data (or, once the request has been fully
-                # delivered, for the stream to end)
-                if (!$ss->{body_pending}) {
-                    $ss->{body_pending} = Future->new;
-                }
-                $parked = 1;
-                await $ss->{body_pending}->without_cancel;
-
-                # Re-fetch stream state (may have changed). A clean end is
-                # answered at the top of the loop, which never touches $ss.
-                $ss = $weak_self->{h2_streams}{$stream_id};
-                return await $disconnect->($parked) unless $ss;
-
-                # Check queue after waking -- a queued event wins over the
-                # body fallthrough (a close can set body_complete AND queue
-                # http.disconnect on the same wake)
-                if (@{$ss->{receive_queue}}) {
-                    return shift @{$ss->{receive_queue}};
-                }
-
-                # The scope ended while this call was parked: same rule,
-                # same order, as the head of this closure.
-                return await $disconnect->($parked) if $scope_ended->();
-
-                # Terminal event already delivered: this wake brought
-                # nothing for the application -- park again rather than
-                # re-synthesize the final body event.
-                next if $ss->{final_request_delivered};
-
+            # SSE buffers its POST until END_STREAM. HTTP can deliver parts.
+            if (!$ss->{final_request_delivered}
+                    && ($ss->{body_complete} || ($kind eq 'http' && length $ss->{body}))) {
                 my $more = $ss->{body_complete} ? 0 : 1;
                 $ss->{final_request_delivered} = 1 unless $more;
                 my $body = $ss->{body};
                 $ss->{body} = '';
-                return {
-                    type => 'http.request',
-                    body => $body,
-                    more => $more,
-                };
+                return { type => "$kind.request", body => $body, more => $more };
             }
-        })->();
-
-        return $future;
+            $ss->{body_pending} //= Future->new;
+            $parked = 1;
+            await $ss->{body_pending}->without_cancel;
+        }
+        return await _request_end($weak_self, $state, \%cap, $parked);
     };
 }
 
@@ -3099,7 +2929,8 @@ sub _h2_create_websocket_receive {
     # so the cap counts it exactly like every other synthesized answer.
     my $scope_end = sub {
         my ($parked) = @_;
-        my $end = _h2_scope_end_event($stream_state) or return undef;
+        return undef unless _h2_refusal_complete($stream_state);
+        my $end = _ws_refusal_end_event();
         return Future->done($end) unless $weak_self;
         return $weak_self->_disconnect_receive_future(\%cap, $end, $parked);
     };
@@ -3191,7 +3022,7 @@ sub _h2_create_websocket_receive {
                 # touches $ss, so the entry going away does not take the
                 # scope's own ending with it.
                 return await $disconnect->($parked)
-                    unless $ss || _h2_scope_end_event($stream_state);
+                    unless $ss || _h2_refusal_complete($stream_state);
             }
         })->();
 
@@ -3567,178 +3398,6 @@ sub _h2_create_sse_scope {
         # it measures THIS stream's send queue (h2 multiplexes many streams over
         # one connection, so the shared TCP buffer is meaningless per stream).
         'pagi.transport'  => ($stream_state->{transport_state} = $self->_h2_transport_state($stream_state)),
-    };
-}
-
-sub _h2_create_sse_receive {
-    my ($self, $stream_id, $stream_state) = @_;
-
-    weaken(my $weak_self = $self);
-
-    # The scope keeps its own reason after the stream leaves h2_streams.
-    # The connection can still be serving other streams at that point.
-    my $sse_disconnect = sub {
-        return {
-            type   => 'sse.disconnect',
-            reason => $stream_state->{connection_state}->disconnect_reason // 'client_closed',
-        };
-    };
-
-    # This scope's cap record and its gate (see _disconnect_receive_future),
-    # closure-local so it outlives the h2_streams entry.
-    my %cap = (scope => 'sse', transport => "HTTP/2 stream $stream_id", count => 0);
-    my $disconnect = sub {
-        my ($parked) = @_;
-        return Future->done($sse_disconnect->()) unless $weak_self;
-        return $weak_self->_disconnect_receive_future(\%cap, $sse_disconnect, $parked);
-    };
-
-    # The answer for a receive made after this scope's clean end -- the
-    # application's own sse.close, or a completed refusal. It goes through the
-    # same gate, so the cap counts it exactly like every other synthesized
-    # answer.
-    my $scope_end = sub {
-        my ($parked) = @_;
-        my $end = _h2_scope_end_event($stream_state) or return undef;
-        return Future->done($end) unless $weak_self;
-        return $weak_self->_disconnect_receive_future(\%cap, $end, $parked);
-    };
-
-    return sub {
-        return Future->done($sse_disconnect->()) unless $weak_self;
-
-        # A clean end the application itself produced -- its own sse.close, or
-        # a completed refusal -- delivers no sse.disconnect of its own, and a
-        # receive made after it reports the end with a reasonless
-        # sse.disconnect (Www.pod "Receiving after the scope's end"). See the
-        # twin in _h2_create_websocket_receive for why this is read from
-        # $stream_state, which outlives the h2_streams entry.
-        if (my $f = $scope_end->()) { return $f }
-
-        return $disconnect->() if $weak_self->{closed};
-
-        my $ss = $weak_self->{h2_streams}{$stream_id};
-        return $disconnect->() unless $ss;
-
-        my $future = (async sub {
-            return $sse_disconnect->() unless $weak_self;
-
-            # True once this call has waited: the answer it then gets is a
-            # delivery of the scope's terminal state, not a repeat request
-            # for it, so the cap does not count it.
-            my $parked = 0;
-
-            my $ss = $weak_self->{h2_streams}{$stream_id};
-            return await $disconnect->($parked) unless $ss;
-
-            # Check queue first
-            if (@{$ss->{receive_queue}}) {
-                return shift @{$ss->{receive_queue}};
-            }
-
-            # SSE delivers the whole POST body in one sse.request.
-            if (!$ss->{sse_request_sent}) {
-                while (1) {
-                    # The scope ended cleanly under this call -- the
-                    # application's own sse.close, sent from another Future
-                    # while this one waits for the request body. The end is
-                    # what this call reports, rather than a truncated body or
-                    # a reason this scope never had. Same rule, same order, as
-                    # the wait loop below and as the head of this closure.
-                    if (my $f = $scope_end->($parked)) { return await $f }
-
-                    if (@{$ss->{receive_queue}}) {
-                        return shift @{$ss->{receive_queue}};
-                    }
-
-                    if ($weak_self->{closed}) {
-                        return await $disconnect->($parked);
-                    }
-
-                    # The stream's close handler has already run; see the twin
-                    # in the disconnect-wait loop below. A clean end never
-                    # reaches here: the park at the top of this loop answers
-                    # it first.
-                    return await $disconnect->($parked)
-                        if !$weak_self->_h2_stream_alive($stream_id);
-
-                    # A reset sets body_complete too. Check for closure on
-                    # every wake, even if another reader took the disconnect.
-                    last if $ss->{body_complete};
-
-                    if (!$ss->{body_pending}) {
-                        $ss->{body_pending} = Future->new;
-                    }
-                    $parked = 1;
-                    await $ss->{body_pending}->without_cancel;
-
-                    $ss = $weak_self->{h2_streams}{$stream_id};
-                    # A clean end is answered at the top of this loop, which
-                    # never touches $ss, so the entry going away does not take
-                    # the scope's own ending with it.
-                    return await $disconnect->($parked)
-                        unless $ss || _h2_scope_end_event($stream_state);
-                }
-
-                $ss->{sse_request_sent} = 1;
-                return {
-                    type => 'sse.request',
-                    body => $ss->{body},
-                    more => 0,
-                };
-            }
-
-            # Wait for disconnect
-            while (1) {
-                # A call already parked when the scope ends cleanly is
-                # answered with that end. Asked ahead of the queue, because the
-                # stream closing after the end still queues the transport's own
-                # disconnect, and it is the scope's ending, not the
-                # transport's, that decides what this call reports.
-                if (my $f = $scope_end->($parked)) { return await $f }
-
-                if (@{$ss->{receive_queue}}) {
-                    return shift @{$ss->{receive_queue}};
-                }
-
-                if ($weak_self->{closed}) {
-                    return await $disconnect->($parked);
-                }
-
-                # Nothing left for this call to wait for, on either count:
-                # this stream's close handler has already run (see the twin in
-                # _h2_create_receive for why parking here would strand the
-                # call), or the scope has already delivered its disconnect --
-                # "once this event has been delivered the scope is over, and a
-                # further receive() resolves with the same sse.disconnect
-                # again" (Www.pod "SSE Disconnect - receive event"). The two
-                # are not the same moment: a server-decided end (the idle
-                # timeout, a shutdown) delivers the event through
-                # _h2_end_sse_stream and only marks the stream ending, leaving
-                # the final END_STREAM to the data callback, which emits it
-                # once the stream's send queue has drained -- so a peer that
-                # stops reading holds the stream open for as long as it likes
-                # after the scope is over.
-                return await $disconnect->($parked)
-                    if !$weak_self->_h2_stream_alive($stream_id)
-                    || $ss->{sse_disconnect_delivered};
-
-                if (!$ss->{body_pending}) {
-                    $ss->{body_pending} = Future->new;
-                }
-                $parked = 1;
-                await $ss->{body_pending}->without_cancel;
-
-                $ss = $weak_self->{h2_streams}{$stream_id};
-                # A clean end is answered at the top of this loop, which never
-                # touches $ss, so the entry going away does not take the
-                # scope's own ending with it.
-                return await $disconnect->($parked)
-                    unless $ss || _h2_scope_end_event($stream_state);
-            }
-        })->();
-
-        return $future;
     };
 }
 
@@ -6227,326 +5886,98 @@ sub _create_scope {
     return $scope;
 }
 
-# Shared by _create_receive (http.request) and _create_sse_receive
-# (sse.request): parses one attempt's worth of a chunked Transfer-Encoding
-# request body out of $self->{buffer}, waiting for more bytes if none are
-# available yet. Returns the next event for the caller's receive() closure
-# to return directly -- a body event (event_type/body/more), the caller's
-# disconnect event (via $make_disconnect on a protocol error, an oversized
-# body, or the connection closing), or a truthful more=>1 placeholder when
-# a receive_pending wake produced no parseable chunk yet.
-#
-# $body_complete_ref/$bytes_read_ref are scalar refs into the caller's own
-# closure-local state so it persists across receive() calls; $event_type
-# is 'http.request' or 'sse.request'; $make_disconnect is a coderef taking
-# "this call had already parked" and returning a Future of this scope's
-# disconnect event, so the caller's max_disconnect_receives cap covers the
-# disconnects synthesized in here too (see _disconnect_receive_future).
-#
-# $clean_end/$make_scope_end are the caller's clean-end predicate and its
-# matching answer, in the same shape. An sse scope carries a request body
-# (Www.pod's sse.request: POST, htmx, datastar), so the application can end
-# that scope with sse.close, or finish a refusal, while a call in here is
-# still waiting for the next chunk; Www.pod "Close SSE - send event" is
-# unconditional that such a call, "pending or later", resolves with the
-# scope's end. Both park sites therefore ask before waiting again. The http
-# scope's own ending -- its terminal response event, sent without reading the
-# rest of the body -- is the same shape and passes the same pair.
-async sub _read_chunked_body {
-    my ($self, $event_type, $make_disconnect, $body_complete_ref, $bytes_read_ref,
-        $clean_end, $make_scope_end) = @_;
+# HTTP and SSE share the request body. Capture the scope rather than looking
+# up current_connection_state after a keep-alive connection has been reused.
+sub _create_receive {
+    my ($self, $request, $kind) = @_;
+    $kind //= 'http';
+    @{$request}{qw(body_complete body_bytes_read continue_sent)} = (0, 0, 0);
 
+    my $state = $self->{current_connection_state};
+    my %cap = (scope => $kind, transport => 'HTTP/1.1', count => 0);
+    weaken(my $weak_self = $self);
+    return sub {
+        return _request_end($weak_self, $state, \%cap) unless $weak_self;
+        return $weak_self->_receive_http_body($request, $state, \%cap);
+    };
+}
+
+async sub _receive_http_body {
+    weaken(my $self = shift);
+    my ($request, $state, $cap) = @_;
     my $parked = 0;
+    my $type = "$cap->{scope}.request";
+    my $length = $request->{content_length} // 0;
 
-    # Wait for data if buffer is empty
-    while (length($self->{buffer}) == 0 && !$self->{closed}) {
-        # The scope ended cleanly under this call. Asked at the top of the
-        # loop, so it covers both the wait about to start and the wake that
-        # brought no chunk with it.
-        return await $make_scope_end->($parked) if $clean_end && $clean_end->();
+    while (1) {
+        # Check again on every wake, before touching any buffered bytes.
+        return await _request_end($self, $state, $cap, $parked)
+            if !$self || $self->{closed} || ($state && !$state->is_connected);
 
-        if (!$self->{receive_pending}) {
-            $self->{receive_pending} = Future->new;
+        if ($request->{body_complete}) {
+            $self->{receive_pending} //= Future->new;
+            $parked = 1;
+            await $self->{receive_pending}->without_cancel;
+            next;
         }
+
+        if (!$request->{chunked} && !$length) {
+            $request->{body_complete} = 1;
+            return { type => $type, body => '', more => 0 };
+        }
+        if ($request->{expect_continue} && !$request->{continue_sent}) {
+            $request->{continue_sent} = 1;
+            $self->_write_server_output($self->{protocol}->serialize_continue);
+        }
+
+        if (length $self->{buffer}) {
+            if (!$request->{chunked}) {
+                my $n = $length - $request->{body_bytes_read};
+                $n = 65536 if $n > 65536;
+                my $body = substr($self->{buffer}, 0, $n, '');
+                $request->{body_bytes_read} += length $body;
+                $request->{body_complete} = $request->{body_bytes_read} == $length;
+                return { type => $type, body => $body, more => $request->{body_complete} ? 0 : 1 };
+            }
+            my $event = $self->_read_chunked_body($request, $type);
+            return $event if $event;
+            return await _request_end($self, $state, $cap, $parked) if $self->{closed};
+        }
+        $self->{receive_pending} //= Future->new;
         $parked = 1;
-        # receive_pending is the connection's wake-up, shared by every
-        # receive. A receive awaits its own without_cancel view of it (here
-        # through _wait_for_body), so an application cancelling the receive
-        # (Future->wait_any cancels the loser) ends only its own wait, not the
-        # wake-up the others share. Every receive_pending and HTTP/2
-        # body_pending park site does the same.
         await $self->_wait_for_body;
-        $self->{receive_pending} = undef;
-
-        # Check queue after waiting
-        if (@{$self->{receive_queue}}) {
-            return shift @{$self->{receive_queue}};
-        }
     }
+}
 
-    if ($self->{closed} && length($self->{buffer}) == 0) {
-        return await $make_disconnect->($parked);
-    }
-
-    # Try to parse chunked data
+# Parse the available bytes. An incomplete chunk needs another body wakeup.
+sub _read_chunked_body {
+    my ($self, $request, $type) = @_;
     my ($data, $consumed, $complete) = $self->{protocol}->parse_chunked_body($self->{buffer});
-
-    # Check for parse error (invalid chunk size)
     if (ref($data) eq 'HASH' && $data->{error}) {
         $self->_handle_disconnect('protocol_error', $data->{message} // 'Bad Request');
         $self->_send_error_response($data->{error}, $data->{message} // 'Bad Request');
         $self->_close;
-        return await $make_disconnect->($parked);
+        return;
     }
-
-    if ($consumed > 0) {
-        substr($self->{buffer}, 0, $consumed) = '';
-
-        # Track total wire bytes read for max_body_size check -- $consumed is
-        # what came off the buffer (chunk framing and trailers included), not
-        # the decoded chunk data, so framing overhead is bound the same as
-        # payload.
-        $$bytes_read_ref += $consumed;
-
-        # Check max_body_size for chunked requests (0 = unlimited)
-        if ($self->{max_body_size} && $$bytes_read_ref > $self->{max_body_size}) {
-            # The same split as the HTTP/2 guard, asked of this scope's own
-            # mirrored send state: a 413 only while no response has started,
-            # and past that point the abnormal end plus a close with no
-            # terminal framing, which is this transport's truncation (Www.pod
-            # "Application Left a Response Incomplete"). _send_error_response
-            # already refuses to write over a started response, so the branch
-            # is what makes the ending say why rather than what stops the
-            # write.
-            my $detail;
-            if (PAGI::Server::EventValidator::scope_started(
-                    $self->{scope_kind} // 'http', $self->{h1_seq})) {
-                $detail = _body_limit_after_start($self->{max_body_size});
-                $self->_log(error => _body_limit_after_start(
-                    $self->{max_body_size}, 'HTTP/1.1'));
-            }
-            else {
-                $detail = "request body exceeded $self->{max_body_size} bytes";
-                $self->_send_error_response(413, 'Payload Too Large');
-            }
-            $self->_handle_disconnect('body_too_large', $detail);
-            $self->_close;
-            return await $make_disconnect->($parked);
+    return unless $consumed;
+    substr($self->{buffer}, 0, $consumed) = '';
+    $request->{body_bytes_read} += $consumed;
+    if ($self->{max_body_size} && $request->{body_bytes_read} > $self->{max_body_size}) {
+        my $detail;
+        if (PAGI::Server::EventValidator::scope_started(
+                $self->{scope_kind} // 'http', $self->{h1_seq})) {
+            $detail = _body_limit_after_start($self->{max_body_size});
+            $self->_log(error => _body_limit_after_start($self->{max_body_size}, 'HTTP/1.1'));
+        } else {
+            $detail = "request body exceeded $self->{max_body_size} bytes";
+            $self->_send_error_response(413, 'Payload Too Large');
         }
-
-        if ($complete) {
-            $$body_complete_ref = 1;
-        }
-
-        return {
-            type => $event_type,
-            body => $data // '',
-            more => $complete ? 0 : 1,
-        };
+        $self->_handle_disconnect('body_too_large', $detail);
+        $self->_close;
+        return;
     }
-
-    # Need more data - wait for it
-    return await $make_scope_end->($parked) if $clean_end && $clean_end->();
-
-    if (!$self->{receive_pending}) {
-        $self->{receive_pending} = Future->new;
-    }
-    $parked = 1;
-    await $self->_wait_for_body;
-    $self->{receive_pending} = undef;
-
-    # Recursive call to re-process - but we can't use __SUB__ in nested async
-    # Just return disconnect if closed
-    if ($self->{closed}) {
-        return await $make_disconnect->($parked);
-    }
-    # The scope ended cleanly while this call waited for the rest of a chunk:
-    # the end is what it reports, rather than the truthful-but-endless more=>1
-    # placeholder below.
-    return await $make_scope_end->($parked) if $clean_end && $clean_end->();
-
-    # This shouldn't happen often - caller should retry
-    return { type => $event_type, body => '', more => 1 };
-}
-
-sub _create_receive {
-    my ($self, $request) = @_;
-
-    # What this closure consumes of the body, and whether it let the client
-    # send it, live on the request record rather than in here: the request tail
-    # asks the same questions after the application returns, to decide what of
-    # the body is still coming (RFC 9112 s9.3). See _begin_body_discard.
-    $request->{body_complete}   = 0;
-    $request->{body_bytes_read} = 0;
-    $request->{continue_sent}   = 0;
-
-    weaken(my $weak_self = $self);
-
-    # This scope's cap record and its gate. See _disconnect_receive_future.
-    my %cap = (scope => 'http', transport => 'HTTP/1.1', count => 0);
-    my $disconnect = sub {
-        my ($parked) = @_;
-        return Future->done({ type => 'http.disconnect' }) unless $weak_self;
-        return $weak_self->_disconnect_receive_future(
-            \%cap, { type => 'http.disconnect' }, $parked);
-    };
-
-    # The sequence can already include a queued final send. This request's
-    # connection state records when its output actually finishes.
-    my $connection = $self->{current_connection_state};
-    my $scope_ended = sub { $connection && $connection->response_complete };
-
-    # Return a wrapper that tracks the Future from the async receive
-    return sub {
-        return Future->done({ type => 'http.disconnect' }) unless $weak_self;
-        return $disconnect->() if $weak_self->{closed};
-
-        my $future = $weak_self->_receive_http_body($request, $disconnect, $scope_ended);
-
-        # Track this Future so we can cancel it on close
-        push @{$weak_self->{receive_futures}}, $future;
-
-        # Clean up completed futures from the list
-        @{$weak_self->{receive_futures}} = grep { !$_->is_ready } @{$weak_self->{receive_futures}};
-
-        return $future;
-    };
-}
-
-# Shared implementation: only the receive wrapper and its scope callbacks are
-# constructed per request. Shift before weakening so @_ cannot keep the
-# connection alive while this coroutine is suspended.
-async sub _receive_http_body {
-    weaken(my $weak_self = shift);
-    my ($request, $disconnect, $scope_ended) = @_;
-
-    my $content_length = $request->{content_length};
-    my $is_chunked = $request->{chunked} // 0;
-    my $expect_continue = $request->{expect_continue} // 0;
-    my $chunk_size = 65536;  # 64KB chunks for large bodies
-    my $has_body = defined($content_length) && $content_length > 0 || $is_chunked;
-
-    return { type => 'http.disconnect' } unless $weak_self;
-
-    # True once this call has waited: the answer it then gets is a
-    # delivery of the scope's terminal state, not a repeat request
-    # for it, so the cap does not count it.
-    my $parked = 0;
-
-    # A retained receive can outlive the request. Once its response has
-    # ended, the connection's queue may already belong to a new scope.
-    return await $disconnect->($parked) if $weak_self->{closed} || $scope_ended->();
-
-    if (@{$weak_self->{receive_queue}}) {
-        return shift @{$weak_self->{receive_queue}};
-    }
-
-    # If body is already complete, wait for disconnect
-    if ($request->{body_complete}) {
-        if (!$weak_self->{receive_pending}) {
-            $weak_self->{receive_pending} = Future->new;
-        }
-
-        if ($weak_self->{closed}) {
-            $weak_self->{receive_pending} = undef;
-            return await $disconnect->($parked);
-        }
-
-        $parked = 1;
-        my $result = await $weak_self->{receive_pending}->without_cancel;
-        # receive_pending may be completed with a value (disconnect event)
-        # or just done() as a signal
-        return $result if ref $result eq 'HASH';
-        # If no value, check queue
-        if (@{$weak_self->{receive_queue}}) {
-            return shift @{$weak_self->{receive_queue}};
-        }
-        return await $disconnect->($parked);
-    }
-
-    # For requests without body, return empty body immediately
-    if (!$has_body) {
-        $request->{body_complete} = 1;
-        return {
-            type => 'http.request',
-            body => '',
-            more => 0,
-        };
-    }
-
-    # Send 100 Continue if client expects it (before reading body)
-    if ($expect_continue && !$request->{continue_sent}) {
-        $request->{continue_sent} = 1;
-        $weak_self->_write_server_output($weak_self->{protocol}->serialize_continue);
-    }
-
-    # Handle chunked Transfer-Encoding
-    if ($is_chunked) {
-        my $reading = $weak_self->_read_chunked_body(
-            'http.request',
-            $disconnect,
-            \$request->{body_complete},
-            \$request->{body_bytes_read},
-            $scope_ended,
-            $disconnect,
-        );
-        return await $reading;
-    }
-
-    # Handle Content-Length based body reading
-    my $remaining = $content_length - $request->{body_bytes_read};
-
-    if ($remaining <= 0) {
-        $request->{body_complete} = 1;
-        return {
-            type => 'http.request',
-            body => '',
-            more => 0,
-        };
-    }
-
-    # Wait for data if buffer is empty
-    while (length($weak_self->{buffer}) == 0 && !$weak_self->{closed}) {
-        if (!$weak_self->{receive_pending}) {
-            $weak_self->{receive_pending} = Future->new;
-        }
-        $parked = 1;
-        await $weak_self->_wait_for_body;
-        $weak_self->{receive_pending} = undef;
-
-        # Check queue after waiting
-        if (@{$weak_self->{receive_queue}}) {
-            return shift @{$weak_self->{receive_queue}};
-        }
-
-        # A completed response also wakes an outstanding body read.
-        return await $disconnect->($parked) if $scope_ended->();
-    }
-
-    # Return disconnect if closed while waiting
-    if ($weak_self->{closed} && length($weak_self->{buffer}) == 0) {
-        return await $disconnect->($parked);
-    }
-
-    # Read up to chunk_size or remaining bytes, whichever is smaller
-    my $to_read = $remaining < $chunk_size ? $remaining : $chunk_size;
-    $to_read = length($weak_self->{buffer}) if length($weak_self->{buffer}) < $to_read;
-
-    my $body = substr($weak_self->{buffer}, 0, $to_read, '');
-    $request->{body_bytes_read} += length($body);
-
-    # Check if we've read all the body
-    my $more = ($request->{body_bytes_read} < $content_length) ? 1 : 0;
-
-    if (!$more) {
-        $request->{body_complete} = 1;
-    }
-
-    return {
-        type => 'http.request',
-        body => $body,
-        more => $more,
-    };
+    $request->{body_complete} = 1 if $complete;
+    return { type => $type, body => $data // '', more => $complete ? 0 : 1 };
 }
 
 # An HTTP/1.x body framed by content-length must be exactly that long, or the
@@ -7087,34 +6518,12 @@ sub _ws_disconnect_event {
     };
 }
 
-# The disconnect receive event this scope must deliver, or undef when its
-# ending delivers none.
-#
-# The scope kind picks the event type, not the accept flag: a websocket or
-# sse scope that ends before it was established still delivers its own
-# scope's event (Www.pod "Disconnect - receive event", "before as well as
-# after websocket.accept"; "SSE Disconnect - receive event", "whether or not
-# sse.start has been sent"). A normally completed refusal is a clean end and
-# delivers no event at all (Www.pod "Meaning per scope", Agreement with
-# disconnect events).
+# Only WebSocket reports an abnormal end as an event.
 sub _scope_disconnect_event {
     my ($self) = @_;
-
-    my $kind = $self->{scope_kind} // 'http';
-    my $seq  = $self->{h1_seq} // '';
-
-    if ($kind eq 'websocket') {
-        return undef if $seq eq 'refusal_complete';
-        return $self->_ws_disconnect_event;
-    }
-    if ($kind eq 'sse') {
-        return undef if $seq eq 'refusal_complete';
-        return {
-            type   => 'sse.disconnect',
-            reason => $self->_end_reason($self),
-        };
-    }
-    return { type => 'http.disconnect' };
+    return unless ($self->{scope_kind} // '') eq 'websocket';
+    return if ($self->{h1_seq} // '') eq 'refusal_complete';
+    return $self->_ws_disconnect_event;
 }
 
 # One scope's cap on receives answered with a SYNTHESIZED end-of-scope event
@@ -7289,25 +6698,11 @@ sub _handle_disconnect {
     # a stale "still connected" snapshot from before it was detected.
     $self->_cancel_drain_waiters($reason);
 
-    # The scope's one disconnect event (Www.pod "Disconnect - receive event"):
-    # for a completed closing handshake, the peer's Close the parser kept. An
-    # h1 scope's disconnect is delivered only here, once, after the marks above.
-    my $disconnect_event = $self->_scope_disconnect_event;
-
-    # A websocket scope keeps its one disconnect as well as queuing it, so a
-    # receive() made after the queued copy was drained is answered with the
-    # very event that was delivered (see _ws_disconnect_event).
-    $self->{ws_disconnect_event} = { %$disconnect_event }
-        if $disconnect_event && $disconnect_event->{type} eq 'websocket.disconnect';
-
-    # Queue disconnect event (do this even if already closed)
-    push @{$self->{receive_queue}}, $disconnect_event if $disconnect_event;
-
-    # Complete any pending receive
-    if ($disconnect_event && $self->{receive_pending} && !$self->{receive_pending}->is_ready) {
-        $self->{receive_pending}->done($disconnect_event);
-        $self->{receive_pending} = undef;
+    if (my $event = $self->_scope_disconnect_event) {
+        $self->{ws_disconnect_event} = { %$event };
+        push @{$self->{receive_queue}}, $event;
     }
+    $self->_wake_receive_pending;
 }
 
 # Send a WebSocket close frame with status code and optional reason
@@ -7405,18 +6800,7 @@ sub _close {
             }
 
             $stream->{h2_closed} = 1;   # liveness for the dispatch wrapper
-            if ($stream->{body_pending} && !$stream->{body_pending}->is_ready
-                && !_h2_refusal_complete($stream)) {
-                # Www.pod "Agreement with disconnect events": this event's
-                # reason MUST match the token the stream's connection_state
-                # was (or will be) marked with.
-                my $reason = $self->_end_reason($stream);
-                my $event = $stream->{is_sse}       ? { type => 'sse.disconnect', reason => $reason }
-                          : $stream->{is_websocket} ? { type => 'websocket.disconnect',
-                                                        code => $self->_end_code($stream), reason => $reason }
-                          :                           { type => 'http.disconnect' };
-                $stream->{body_pending}->done($event);
-            }
+            $self->_h2_wake_pending($stream);
             # Release producers blocked on per-stream backpressure so they
             # don't hang on a connection that is going away.
             $self->_h2_resolve_stream_drain_waiters($stream);
@@ -8079,216 +7463,7 @@ sub _create_sse_scope {
 
 sub _create_sse_receive {
     my ($self, $request) = @_;
-
-    my $content_length = $request->{content_length};
-    my $is_chunked = $request->{chunked} // 0;
-    my $expect_continue = $request->{expect_continue} // 0;
-    my $has_body = defined($content_length) && $content_length > 0 || $is_chunked;
-
-    # On the request record for the same reason as the http scope's twin: the
-    # tail of a kept-alive stream asks what is left of this body.
-    $request->{body_complete}   = 0;
-    $request->{body_bytes_read} = 0;
-    $request->{continue_sent}   = 0;
-
-    weaken(my $weak_self = $self);
-
-    # Helper to create SSE disconnect event with reason
-    my $sse_disconnect = sub {
-        return {
-            type   => 'sse.disconnect',
-            reason => $weak_self ? $weak_self->_end_reason($weak_self) : 'client_closed',
-        };
-    };
-
-    # This scope's cap record and its gate. See _disconnect_receive_future.
-    my %cap = (scope => 'sse', transport => 'HTTP/1.1', count => 0);
-    my $disconnect = sub {
-        my ($parked) = @_;
-        return Future->done($sse_disconnect->()) unless $weak_self;
-        return $weak_self->_disconnect_receive_future(\%cap, $sse_disconnect, $parked);
-    };
-
-    # The answer for a receive made after this scope's clean end -- the
-    # application's own sse.close, or a completed refusal. It goes through the
-    # same gate, so the cap counts it exactly like every other synthesized
-    # answer.
-    my $scope_end = sub {
-        my ($parked) = @_;
-        return Future->done(_sse_scope_end_event()) unless $weak_self;
-        return $weak_self->_disconnect_receive_future(
-            \%cap, \&_sse_scope_end_event, $parked);
-    };
-
-    # This scope reached a clean end: the application closed its own stream
-    # with sse.close, or the server finished its output of a refusal. The send
-    # state is the whole fact -- advance_sse reaches 'closed' only through
-    # sse.close and 'refusal_complete' only through a finished refusal
-    # response -- so a server-decided end (shutdown, idle timeout) or a
-    # transport that goes away is never one of these.
-    my $clean_end = sub {
-        return 0 unless $weak_self;
-        return PAGI::Server::EventValidator::scope_send_clean('sse', $weak_self->{h1_seq});
-    };
-
-    # The stream is over: the transport is gone, or the application abandoned
-    # a started stream without sse.close (_handle_sse_request's tail marks it
-    # finished). Nothing more will ever arrive on this scope, so answer with
-    # its disconnect instead of blocking forever. A clean end is not here --
-    # the scope-end answer below reports that one.
-    my $stream_over = sub {
-        return 1 unless $weak_self;
-        return $weak_self->{closed} || $weak_self->{sse_finished};
-    };
-
-    return sub {
-        # A clean end the application itself produced -- its own sse.close, or
-        # a finished refusal response -- delivers no sse.disconnect of its own
-        # (Www.pod "SSE Disconnect - receive event" lists what does: the client
-        # disconnecting, and the server shutting down a started stream). A
-        # receive made after it reports the end, with the reason key absent,
-        # because the object was marked complete with no reason to agree with
-        # (Www.pod "Receiving after the scope's end"). Asked ahead of the
-        # transport test, because the ending is a fact about the scope: the
-        # connection closes when the application returns, not at the terminal
-        # event, so the app may well still be running against a live socket.
-        # The websocket receive answers the same way, and so does the h2 side
-        # of both.
-        return $scope_end->()
-            if $weak_self && $clean_end->();
-
-        if ($stream_over->()) {
-            return $disconnect->();
-        }
-
-        my $future = (async sub {
-            # True once this call has waited: the answer it then gets is a
-            # delivery of the scope's terminal state, not a repeat request
-            # for it, so the cap does not count it.
-            my $parked = 0;
-
-            if ($stream_over->()) {
-                return await $disconnect->($parked);
-            }
-
-            # Check queue first
-            if (@{$weak_self->{receive_queue}}) {
-                return shift @{$weak_self->{receive_queue}};
-            }
-
-            # Handle request body for POST/PUT SSE requests
-            if ($has_body && !$request->{body_complete}) {
-                # Send 100 Continue if client expects it (before reading body)
-                if ($expect_continue && !$request->{continue_sent}) {
-                    $request->{continue_sent} = 1;
-                    $weak_self->_write_server_output($weak_self->{protocol}->serialize_continue);
-                }
-
-                if ($is_chunked) {
-                    # The clean-end pair travels with the disconnect: this
-                    # sub parks on the same receive_pending, and the sibling
-                    # Content-Length branch below asks the same question in
-                    # the same place.
-                    my $reading = $weak_self->_read_chunked_body(
-                        'sse.request',
-                        $disconnect,
-                        \$request->{body_complete},
-                        \$request->{body_bytes_read},
-                        $clean_end,
-                        $scope_end,
-                    );
-                    return await $reading;
-                }
-
-                my $remaining = $content_length - $request->{body_bytes_read};
-
-                # Wait for data if buffer is empty
-                while (length($weak_self->{buffer}) == 0 && !$weak_self->{closed} && $remaining > 0) {
-                    # The scope ended cleanly under this call -- sse.close from
-                    # another Future while this one waits for the request body.
-                    # The end is what this call reports, rather than a
-                    # truncated body or a reason this scope never had. The h2
-                    # twin asks in the same place.
-                    return await $scope_end->($parked) if $clean_end->();
-
-                    if (!$weak_self->{receive_pending}) {
-                        $weak_self->{receive_pending} = Future->new;
-                    }
-                    $parked = 1;
-                    await $weak_self->_wait_for_body;
-                    $weak_self->{receive_pending} = undef;
-
-                    if (@{$weak_self->{receive_queue}}) {
-                        return shift @{$weak_self->{receive_queue}};
-                    }
-                }
-
-                if ($weak_self->{closed}) {
-                    return await $disconnect->($parked);
-                }
-
-                # Read available data up to remaining
-                my $to_read = $remaining < length($weak_self->{buffer})
-                    ? $remaining
-                    : length($weak_self->{buffer});
-
-                my $chunk = substr($weak_self->{buffer}, 0, $to_read, '');
-                $request->{body_bytes_read} += length($chunk);
-
-                my $more = ($request->{body_bytes_read} < $content_length) ? 1 : 0;
-                $request->{body_complete} = 1 if !$more;
-
-                return {
-                    type => 'sse.request',
-                    body => $chunk,
-                    more => $more,
-                };
-            }
-
-            # No body or body complete - return empty body if not yet returned
-            if (!$request->{body_complete}) {
-                $request->{body_complete} = 1;
-                return {
-                    type => 'sse.request',
-                    body => '',
-                    more => 0,
-                };
-            }
-
-            # Wait for disconnect
-            while (1) {
-                # A call already parked when the scope ends cleanly is
-                # answered with that end, for the reason the head of this
-                # closure gives. Asked ahead of the queue: a transport that
-                # goes away after a clean end still queues its own disconnect,
-                # and it is the scope's ending, not the transport's, that
-                # decides what this call reports.
-                return await $scope_end->($parked)
-                    if $clean_end->();
-
-                if (@{$weak_self->{receive_queue}}) {
-                    return shift @{$weak_self->{receive_queue}};
-                }
-
-                if ($weak_self->{closed}) {
-                    return await $disconnect->($parked);
-                }
-
-                if (!$weak_self->{receive_pending}) {
-                    $weak_self->{receive_pending} = Future->new;
-                }
-                $parked = 1;
-                await $weak_self->{receive_pending}->without_cancel;
-                $weak_self->{receive_pending} = undef;
-            }
-        })->();
-
-        # Track this Future
-        push @{$weak_self->{receive_futures}}, $future;
-        @{$weak_self->{receive_futures}} = grep { !$_->is_ready } @{$weak_self->{receive_futures}};
-
-        return $future;
-    };
+    return $self->_create_receive($request, 'sse');
 }
 
 sub _format_sse_event {

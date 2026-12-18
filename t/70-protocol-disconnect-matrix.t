@@ -119,11 +119,11 @@ sub make_app {
 
         $r->{parked} = 1;
         my $rf = $receive->();
-        await Future->wait_any($rf->without_cancel, $loop->delay_future(after => $case eq 'post' ? 0.8 : 4));
+        await Future->wait_any(Future->wait_all($rf->without_cancel), $loop->delay_future(after => $case eq 'post' ? 0.8 : 4));
         $r->{recv_ready} = $rf->is_ready ? 1 : 0;
-        $r->{recv} = !$rf->is_ready ? 'PENDING'
-                   : $rf->is_failed ? 'FAILED:' . ($rf->failure)[0]
-                   : join(',', map { "$_=" . ($rf->get->{$_} // '') } sort keys %{$rf->get});
+        if ($rf->is_ready) {
+            $r->{recv} = $rf->is_failed ? [($rf->failure)[1,2]] : $rf->get;
+        }
         $r->{obj_reason} = $conn ? $conn->disconnect_reason : undef;
         # Every cell here expects an answer. Hand an unanswered one to the
         # caller anyway, so the suspended async sub behind it is not reaped
@@ -291,8 +291,8 @@ my %expect = (
     'h1 ws post'         => { type => 'http.disconnect', reason => undef, obj_reason => undef,
                               complete => 1,                                               term => '-' },
     'h1 ws acc close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
-    'h1 sse pre close'   => { type => 'sse.disconnect',       reason => 'client_closed', term => '-' },
-    'h1 sse mid close'   => { type => 'sse.disconnect',       reason => 'client_closed', term => 'resolved' },
+    'h1 sse pre close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => '-' },
+    'h1 sse mid close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => 'resolved' },
     'h1 sse post'        => { type => 'sse.disconnect', reason => undef, obj_reason => undef,
                               complete => 1,                                               term => '-' },
     'h2 ws pre rst'      => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
@@ -303,10 +303,10 @@ my %expect = (
                               complete => 1,                                               term => '-' },
     'h2 ws acc rst'      => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
     'h2 ws acc close'    => { type => 'websocket.disconnect', reason => 'client_closed', term => '-' },
-    'h2 sse pre rst'     => { type => 'sse.disconnect',       reason => 'client_closed', term => '-' },
-    'h2 sse pre close'   => { type => 'sse.disconnect',       reason => 'client_closed', term => '-' },
-    'h2 sse mid rst'     => { type => 'sse.disconnect',       reason => 'client_closed', term => 'resolved' },
-    'h2 sse mid close'   => { type => 'sse.disconnect',       reason => 'client_closed', term => 'resolved' },
+    'h2 sse pre rst'     => { failure => 'pagi.disconnected', reason => 'client_closed', term => '-' },
+    'h2 sse pre close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => '-' },
+    'h2 sse mid rst'     => { failure => 'pagi.disconnected', reason => 'client_closed', term => 'resolved' },
+    'h2 sse mid close'   => { failure => 'pagi.disconnected', reason => 'client_closed', term => 'resolved' },
     'h2 sse post'        => { type => 'sse.disconnect', reason => undef, obj_reason => undef,
                               complete => 1,                                               term => '-' },
 
@@ -329,11 +329,16 @@ my %expect = (
 sub check_cell {
     my ($label, $r, $warns) = @_;
     my $e = $expect{$label} or die "no expectation for $label";
-    my %recv = $r->{recv} && $r->{recv} ne 'PENDING' ? map { split /=/, $_, 2 } split /,/, $r->{recv} : ();
     subtest $label => sub {
-        is($recv{type},   $e->{type},   'event type');
-        is($recv{reason}, $e->{reason}, 'event reason token');
-        is($recv{code},   $e->{code},   'event close code') if exists $e->{code};
+        if ($e->{failure}) {
+            is($r->{recv}, [$e->{failure}, $e->{reason}], 'interrupted receive');
+        } elsif ($e->{complete} && !defined $e->{reason}) {
+            is($r->{recv}, { type => $e->{type} }, 'clean end has only the type');
+        } else {
+            is($r->{recv}{type}, $e->{type}, 'event type');
+            is($r->{recv}{reason}, $e->{reason}, 'event reason token');
+            is($r->{recv}{code}, $e->{code}, 'event close code') if exists $e->{code};
+        }
         my $obj = exists $e->{obj_reason} ? $e->{obj_reason} : $e->{reason};
         is($r->{obj_reason}, $obj, 'object reason agrees with the event');
         is($r->{term_send} // '-', $e->{term}, 'terminal send settlement');

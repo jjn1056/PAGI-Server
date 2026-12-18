@@ -212,8 +212,8 @@ my @KINDS = qw(websocket sse http);
 # transport drop is 1006/client_closed on websocket.
 my %EXPECTED = (
     websocket => { type => 'websocket.disconnect', code => 1006, reason => 'client_closed' },
-    sse       => { type => 'sse.disconnect', reason => 'client_closed' },
-    http      => { type => 'http.disconnect' },
+    sse       => ['pagi.disconnected', 'client_closed'],
+    http      => ['pagi.disconnected', 'client_closed'],
 );
 
 # Bring the scope to the point where its next receive() can only be answered
@@ -241,6 +241,12 @@ my $open_scope = async sub {
 
 # One receive parked across the scope's ending, a second made in the same
 # turn as that delivery, a third after a yielded tick. Results land in $out.
+async sub read_result {
+    my ($read) = @_;
+    await Future->wait_all($read);
+    return $read->is_failed ? [($read->failure)[1,2]] : $read->get;
+}
+
 sub three_receives {
     my ($kind, $out) = @_;
     return async sub {
@@ -250,12 +256,12 @@ sub three_receives {
 
         # Recorded one at a time, so a receive that never resolves leaves the
         # ones before it in the record and the failure names which call hung.
-        my $parked = await $receive->();          # pending when the scope ends
+        my $parked = await read_result($receive->());          # pending when the scope ends
         push @{ $out->{events} }, $parked;
-        my $same = await $receive->();            # same turn, no yield
+        my $same = await read_result($receive->());            # same turn, no yield
         push @{ $out->{events} }, $same;
         await $loop->delay_future(after => 0);    # one turn of the event loop
-        my $later = await $receive->();
+        my $later = await read_result($receive->());
         push @{ $out->{events} }, $later;
 
         $out->{reason}   = $cs->disconnect_reason;
@@ -287,7 +293,7 @@ for my $kind (@KINDS) {
 
         ok(!$ALARM_FIRED, 'the pump finished without the test alarm');
         is($out{events}, [ ($EXPECTED{$kind}) x 3 ],
-            'all three receives resolved with the scope\'s disconnect event');
+            'all three receives report the same outcome');
         is($out{returned}, 1, 'the application returned');
         is($out{reason}, 'client_closed', 'the object reports the same ending');
         is(log_levels_since($mark), {}, 'the scope logged nothing at any level');
@@ -336,11 +342,11 @@ for my $kind (qw(http sse)) {
                 $prefix = await $receive->() if $kind eq 'http';
                 $first = $receive->();
                 $other = $receive->() if $second eq 'already pending';
-                push @events, await $first;
+                push @events, await read_result($first);
                 $reason = $cs->disconnect_reason;
-                push @events, await ($other // $receive->());
+                push @events, await read_result($other // $receive->());
                 await $removed;
-                push @events, await $receive->();
+                push @events, await read_result($receive->());
                 return;
             };
 
@@ -384,9 +390,7 @@ for my $kind (qw(http sse)) {
             $removed->done;
             exchange_frames($client, $sock, 60, sub { @events == 3 });
             is($reason, 'client_closed', 'scope records the reset');
-            my $expected = $kind eq 'sse'
-                ? { type => 'sse.disconnect', reason => $reason }
-                : { type => 'http.disconnect' };
+            my $expected = ['pagi.disconnected', $reason];
             is(\@events, [ ($expected) x 3 ], 'every reader sees disconnect, never a final body');
 
             ok($sibling && $sibling->is_connected, 'sibling still connected');
@@ -465,7 +469,7 @@ for my $kind (@KINDS) {
 
         ok(!$ALARM_FIRED, 'the pump finished without the test alarm');
         is($out{events}, [ ($EXPECTED{$kind}) x 3 ],
-            'all three receives resolved with the scope\'s disconnect event');
+            'all three receives report the same outcome');
         is($out{returned}, 1, 'the application returned');
         is($out{reason}, 'client_closed', 'the object reports the same ending');
         is(log_levels_since($mark), {}, 'the scope logged nothing at any level');
@@ -557,8 +561,8 @@ subtest 'h2 sse: a further receive after the idle timeout is answered while the 
         await $receive->();                       # sse.request
         await $send->({ type => 'sse.start' });
 
-        push @events, await $receive->();         # parked until the timeout
-        push @events, await $receive->();         # same turn, no yield
+        push @events, await read_result($receive->());  # parked until the timeout
+        push @events, await read_result($receive->());  # same turn, no yield
         $returned = 1;
         return;
     };
@@ -573,7 +577,7 @@ subtest 'h2 sse: a further receive after the idle timeout is answered while the 
     exchange_frames($client, $client_sock, 60);   # long enough for the 0.3s timeout
 
     ok(!$ALARM_FIRED, 'the pump finished without the test alarm');
-    is(\@events, [ ({ type => 'sse.disconnect', reason => 'idle_timeout' }) x 2 ],
+    is(\@events, [ (['pagi.disconnected', 'idle_timeout']) x 2 ],
         'both receives resolved with the same idle-timeout disconnect');
     is($returned, 1, 'the application returned');
     is(log_levels_since($mark), { warn => 1 }, 'the scope logged one warn line');
@@ -773,6 +777,7 @@ subtest 'h2 http: a receive parked on the body is answered by the terminal event
         my $cs = $scope->{'pagi.connection'};
         $cs->on_complete(sub { push @completes, 1 });
         my $parked = $receive->();
+        ok(!$parked->is_ready, 'receive is waiting for the first bytes');
         await $send->({ type => 'http.response.start', status => 401,
                         headers => [['content-type', 'text/plain'], ['content-length', 4]] });
         await $send->({ type => 'http.response.body', body => 'nope' });
@@ -787,8 +792,7 @@ subtest 'h2 http: a receive parked on the body is answered by the terminal event
     my $client = create_client();
     complete_h2_handshake($client, $client_sock);
     my $sid = submit_open_request($client, $client_sock, 'POST');
-    # One body chunk, no END_STREAM: the receive is parked waiting for more.
-    send_stream_data($client, $client_sock, $sid, 'hello', 0);
+    # No DATA or END_STREAM. The reader must actually be parked.
     exchange_frames($client, $client_sock, 20);
 
     ok(!$ALARM_FIRED, 'the pump finished without the test alarm');
@@ -855,10 +859,7 @@ subtest 'h2 http: a client RST after the complete response leaves the scope ende
     shutdown_server($server);
 };
 
-# The cap counts only the answers the server has to invent. The stream closing
-# behind the terminal event queues this scope's own http.disconnect, and the
-# first receive is handed that one -- a delivery, free, as t/75 pins for every
-# scope. With the cap at 1 it therefore takes three calls to reach it.
+# With nobody waiting at completion, the cap applies from the first late call.
 subtest 'h2 http: receives after the scope ended are capped' => sub {
     reset_case();
     my (@events, @errors);
@@ -868,7 +869,7 @@ subtest 'h2 http: receives after the scope ended are capped' => sub {
         await $send->({ type => 'http.response.start', status => 401,
                         headers => [['content-type', 'text/plain'], ['content-length', 4]] });
         await $send->({ type => 'http.response.body', body => 'nope' });
-        for my $try (1 .. 3) {
+        for my $try (1 .. 2) {
             my $ok = eval { push @events, await $receive->(); 1 };
             push @errors, $@ unless $ok;
         }
@@ -885,8 +886,7 @@ subtest 'h2 http: receives after the scope ended are capped' => sub {
     exchange_frames($client, $client_sock, 20);
 
     ok(!$ALARM_FIRED, 'the pump finished without the test alarm');
-    is(\@events, [ ({ type => 'http.disconnect' }) x 2 ],
-        'the queued delivery and one capped answer were both handed over');
+    is(\@events, [ { type => 'http.disconnect' } ], 'one answer allowed by the cap');
     is(scalar @errors, 1, 'the receive past the cap failed');
     like($errors[0], qr/max_disconnect_receives/,
         'the failure names the cap that produced it');

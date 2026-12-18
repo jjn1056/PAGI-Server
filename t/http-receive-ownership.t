@@ -69,4 +69,28 @@ subtest 'a retained receive belongs to the completed keep-alive request' => sub 
     ok($conn->{current_connection_state}->is_connected, 'the next request is still live');
 };
 
+for my $kind (qw(http sse)) {
+    subtest "$kind first read after abort ignores buffered input" => sub {
+        my $conn = PAGI::Server::Connection->new(max_disconnect_receives => 1);
+        my $state = $conn->{current_connection_state} = PAGI::Server::ConnectionState->new(connection => $conn);
+        $conn->{buffer} = 'abc';
+        my $request = { content_length => 3 };
+        my $receive = $kind eq 'sse' ? $conn->_create_sse_receive($request)
+                                     : $conn->_create_receive($request);
+        $state->_mark_disconnected('app_abort');
+        for (1 .. 3) {
+            my $read = $receive->();
+            ok($read->is_failed, 'a terminal scope cannot deliver buffered input');
+            is([($read->failure)[1,2]], ['pagi.disconnected', 'app_abort'], 'failure survives the event cap')
+                if $read->is_failed;
+        }
+        is($conn->{buffer}, 'abc', 'no bytes consumed');
+        undef $conn;
+        my $late = $receive->();
+        ok($late->is_failed, 'failure survives transport release');
+        is([($late->failure)[1,2]], ['pagi.disconnected', 'app_abort'], 'scope keeps its reason')
+            if $late->is_failed;
+    };
+}
+
 done_testing;

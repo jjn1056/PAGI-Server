@@ -16,22 +16,9 @@ plan skip_all => "Server integration tests not supported on Windows" if $^O eq '
 # Test: max_disconnect_receives -- the cap on receives answered
 #       with a synthesized disconnect event
 # ============================================================
-# L<PAGI::Spec::Www> ("Disconnect - receive event" for http and websocket,
-# "SSE Disconnect - receive event") says a receive() made after the scope's
-# disconnect event has been delivered resolves with that event again. An
-# application whose receive loop never checks for the event therefore spins
-# synchronously: the server answers from an already-resolved Future, the
-# event loop never turns, and every other connection in the process is
-# starved.
-#
-# PAGI::Server keeps the re-delivery and bounds it. After
-# max_disconnect_receives such answers on one scope, the next receive()
-# fails instead, which ends the application coroutine and returns the
-# process to its event loop. The bound is configurable and 0 restores
-# unbounded re-delivery. Www.pod "Meaning per scope", under "Receiving after
-# the scope's end", allows exactly this and leaves the number to the server
-# (PAGI::Server::Compliance, PAGI SPECIFICATION RULINGS); the cases below pin
-# both the bound and the spec behaviours it must not disturb.
+# Repeating a clean HTTP or SSE end, or a WebSocket disconnect, returns
+# an immediate event up to the cap. Abnormal HTTP and SSE ends are failures
+# on every call, even after more calls than the configured event cap.
 
 use PAGI::Server;
 use PAGI::Server::Connection;
@@ -293,6 +280,7 @@ my $start_scope = async sub {
     if ($kind eq 'sse') {
         await $receive->();                       # sse.request
         await $send->({ type => 'sse.start' });
+        await $send->({ type => 'sse.close' });
         return;
     }
     await $receive->();                           # http.request
@@ -308,8 +296,12 @@ my $start_scope = async sub {
 # the case that needs receives genuinely parked when the client leaves.
 my $start_open_scope = async sub {
     my ($kind, $receive, $send) = @_;
-    return await $start_scope->($kind, $receive, $send) if $kind ne 'http';
-
+    return await $start_scope->($kind, $receive, $send) if $kind eq 'websocket';
+    if ($kind eq 'sse') {
+        await $receive->();
+        await $send->({ type => 'sse.start' });
+        return;
+    }
     await $receive->();                           # http.request
     await $send->({ type => 'http.response.start', status => 200,
                     headers => [['content-type', 'text/plain']] });
@@ -338,15 +330,8 @@ my %DISCONNECT_TYPE = (
     http      => 'http.disconnect',
 );
 
-# How many of a sloppy loop's answers are ordinary deliveries rather than
-# capped ones, per scope, once the client has gone. A websocket or sse loop
-# is parked on its first post-start receive when the disconnect is detected,
-# so that one call is answered from the scope's queued event. An h1 http loop
-# never gets that far: its first receive after a completed response is
-# answered from the completed-response branch, before the client has even
-# left, so every one of its answers is a capped one.
-my %DELIVERED_H1 = (websocket => 1, sse => 1, http => 0);
-my %DELIVERED_H2 = (websocket => 1, sse => 1, http => 1);
+# Only the WebSocket reader is parked when the peer leaves.
+my %DELIVERED = (websocket => 1, sse => 0, http => 0);
 
 # The line the existing app-exception path logs when the failed receive ends
 # the coroutine. The cap does not suppress it and does not replace it.
@@ -391,7 +376,7 @@ for my $kind (@KINDS) {
         # lines are out.
         pump(40, sub { $$wire2 =~ m{^HTTP/1\.1 200} });
 
-        my $expected = $DEFAULT_CAP + $DELIVERED_H1{$kind};
+        my $expected = $DEFAULT_CAP + $DELIVERED{$kind};
         ok(!$ALARM_FIRED, 'the cap stopped the loop; the test alarm never fired');
         is($n, $expected, "loop ran $DEFAULT_CAP capped answers plus its deliveries");
         is([map { $_ } @types], [($DISCONNECT_TYPE{$kind}) x 3],
@@ -462,7 +447,15 @@ for my $kind (@KINDS) {
             await $start_open_scope->($kind, $receive, $send);
 
             my @f = map { $receive->() } 1 .. 3;
-            for my $f (@f) { push @pending_types, (await $f)->{type} }
+            await Future->wait_all(@f);
+            if ($kind ne 'websocket') {
+                for my $read (@f, map { $receive->() } 1 .. $DEFAULT_CAP + 1) {
+                    push @pending_types, $read->is_failed ? [($read->failure)[1,2]] : 'unexpected result';
+                }
+                $failure = 'observed';
+                return;
+            }
+            @pending_types = map { $_->get->{type} } @f;
 
             for my $i (1 .. $DEFAULT_CAP) {
                 await $receive->();
@@ -482,6 +475,14 @@ for my $kind (@KINDS) {
         pump(30, sub { length $failure });
 
         ok(!$ALARM_FIRED, 'the application finished without the test alarm');
+        if ($kind ne 'websocket') {
+
+            is(\@pending_types, [ (['pagi.disconnected', 'client_closed']) x (3 + $DEFAULT_CAP + 1) ],
+                'pending and repeated reads fail with the original reason beyond the event cap');
+            is(log_levels_since($mark), {}, 'no cap error on failed reads');
+            shutdown_server($server);
+            return;
+        }
         is(\@pending_types, [($DISCONNECT_TYPE{$kind}) x 3],
             'all three pending receives resolved with the disconnect event');
         is($after, $DEFAULT_CAP, "the next $DEFAULT_CAP receives resolved");
@@ -659,16 +660,17 @@ SKIP: {
             $client->submit_rst_stream($sid, 8);          # CANCEL
             $client_sock->syswrite($client->mem_send);
             exchange_frames($client, $client_sock, 30,
-                            sub { $n >= $DEFAULT_CAP + $DELIVERED_H2{$kind} });
+                            sub { $n >= $DEFAULT_CAP + $DELIVERED{$kind} });
 
             ok(!$ALARM_FIRED, 'the cap stopped the loop; the test alarm never fired');
-            is($n, $DEFAULT_CAP + $DELIVERED_H2{$kind},
+            is($n, $DEFAULT_CAP + $DELIVERED{$kind},
                 "loop ran $DEFAULT_CAP capped answers plus its deliveries");
 
             my $message = cap_message($DEFAULT_CAP + 1, $DEFAULT_CAP);
             # HTTP delivered its response before the cap. The peer reset
             # the WebSocket and SSE streams while their apps were waiting.
-            my $when = $kind eq 'http' ? '(after response complete)' : 'after scope end';
+            my $when = $kind eq 'http' ? '(after response complete)'
+                     : $kind eq 'sse'  ? 'after sse.start ended cleanly' : 'after scope end';
             is([map { $_->{message} } grep { $_->{level} eq 'error' } @LOG],
                 [ "$kind scope on HTTP/2 stream $sid: $message",
                   "PAGI application error $when (HTTP/2 stream $sid): $message" ],
@@ -723,13 +725,6 @@ SKIP: {
         subtest "h2 $kind: receives pending at disconnect do not count against the cap" => sub {
             reset_case();
 
-            # Three receives held parked across the scope's ending, and the
-            # capped loop that follows them made in the same turn as their
-            # delivery, exactly as the h1 arm does. A websocket or sse scope
-            # ends here with the connection and the close sweep answers all
-            # three; an http scope is ended by RST_STREAM and has one queued
-            # http.disconnect, so the other two are answered from the ended
-            # stream (t/http2/43). None of the three counts against the cap.
             my $pending = 3;
 
             my @pending_types;
@@ -740,7 +735,15 @@ SKIP: {
                 await $start_open_scope->($kind, $receive, $send);
 
                 my @f = map { $receive->() } 1 .. $pending;
-                for my $f (@f) { push @pending_types, (await $f)->{type} }
+                await Future->wait_all(@f);
+                if ($kind ne 'websocket') {
+                    for my $read (@f, map { $receive->() } 1 .. $DEFAULT_CAP + 1) {
+                        push @pending_types, $read->is_failed ? [($read->failure)[1,2]] : 'unexpected result';
+                    }
+                    $failure = 'observed';
+                    return;
+                }
+                @pending_types = map { $_->get->{type} } @f;
 
                 for my $i (1 .. $DEFAULT_CAP) {
                     await $receive->();
@@ -768,6 +771,14 @@ SKIP: {
             exchange_frames($client, $client_sock, 20);
 
             ok(!$ALARM_FIRED, 'the application finished without the test alarm');
+            if ($kind ne 'websocket') {
+                is(\@pending_types, [ (['pagi.disconnected', 'client_closed']) x (3 + $DEFAULT_CAP + 1) ],
+                    'pending and repeated reads fail with the original reason beyond the event cap');
+                is(log_levels_since($mark), {}, 'no cap error on failed reads');
+                eval { $stream_io->close_now };
+                shutdown_server($server);
+                return;
+            }
             is(\@pending_types, [($DISCONNECT_TYPE{$kind}) x $pending],
                 "all $pending pending receives resolved with the disconnect event");
             is($after, $DEFAULT_CAP, "the next $DEFAULT_CAP receives resolved");

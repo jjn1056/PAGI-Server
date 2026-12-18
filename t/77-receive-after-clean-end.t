@@ -221,7 +221,12 @@ sub clean_end_app {
             $arm->();
         }
 
-        $obs->{answer}  = await bounded_wait($under_test);
+        if ($case eq 'client_drop') {
+            await bounded_wait(Future->wait_all($under_test));
+            $obs->{failure} = [($under_test->failure)[1,2]] if $under_test->is_failed;
+        } else {
+            $obs->{answer} = await bounded_wait($under_test);
+        }
         $obs->{pending} = $under_test->is_ready ? 0 : 1;
         $obs->{object}  = {
             is_connected      => $cs->is_connected ? 1 : 0,
@@ -1138,30 +1143,26 @@ for my $transport (qw(h1 h2)) {
 # 8. Control: an end the transport imposed still carries its reason
 # ============================================================
 
-subtest 'h1: a client that drops mid-stream still delivers sse.disconnect' => sub {
+subtest 'h1: a client that drops mid-stream fails the SSE read' => sub {
     my ($before) = h1_run('client_drop', 'pending');
 
     is($before->{returned}, 1, 'the application ran to the end');
-    is($before->{answer}{type}, 'sse.disconnect', 'the pending receive answered with the event');
-    like($before->{answer}{reason}, qr/^(?:client_closed|read_error)$/,
-        'carrying the reason the scope recorded');
+    my $reason = $before->{object}{disconnect_reason};
+    like($reason, qr/^(?:client_closed|read_error)$/, 'the scope records peer loss');
+    is($before->{failure}, ['pagi.disconnected', $reason], 'the receive failed with that reason');
     is($before->{object}{is_connected}, 0, 'the object reports the disconnect');
-    is($before->{object}{disconnect_reason}, $before->{answer}{reason},
-        'and agrees with the event on the reason');
     ok(!$ALARM_FIRED, 'no pump needed its alarm');
 };
 
-subtest 'h2: a client that drops mid-stream still delivers sse.disconnect' => sub {
+subtest 'h2: a client that drops mid-stream fails the SSE read' => sub {
     skip_all 'HTTP/2 not available' unless $have_h2;
     my ($before) = h2_run('client_drop', 'pending');
 
     is($before->{returned}, 1, 'the application ran to the end');
-    is($before->{answer}{type}, 'sse.disconnect', 'the pending receive answered with the event');
-    like($before->{answer}{reason}, qr/^(?:client_closed|read_error)$/,
-        'carrying the reason the scope recorded');
+    my $reason = $before->{object}{disconnect_reason};
+    like($reason, qr/^(?:client_closed|read_error)$/, 'the scope records peer loss');
+    is($before->{failure}, ['pagi.disconnected', $reason], 'the receive failed with that reason');
     is($before->{object}{is_connected}, 0, 'the object reports the disconnect');
-    is($before->{object}{disconnect_reason}, $before->{answer}{reason},
-        'and agrees with the event on the reason');
     ok(!$ALARM_FIRED, 'no pump needed its alarm');
 };
 
