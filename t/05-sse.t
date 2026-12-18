@@ -4,6 +4,7 @@ use Test2::V0;
 use IO::Async::Loop;
 use Net::Async::HTTP;
 use Future::AsyncAwait;
+use Future;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 
@@ -12,20 +13,20 @@ use lib "$FindBin::Bin/../lib";
 eval { require Future::IO::Impl::IOAsync };
 
 use PAGI::Server;
+use PAGI::Server::ConnectionState;
 
 plan skip_all => "Server integration tests not supported on Windows" if $^O eq 'MSWin32';
 
-# Load example app
-my $app_path = "$FindBin::Bin/../examples/05-sse-broadcaster/app.pl";
-my $app = do $app_path;
-die "Failed to load app from $app_path: $@" if $@;
-die "App did not return coderef" unless ref $app eq 'CODE';
+my $app;
+if ($] >= 5.040) {
+    $app = do "$FindBin::Bin/../examples/05-sse-broadcaster/app.pl" or die $@ || $!;
+}
 
 my $loop = IO::Async::Loop->new;
 
 # Helper to create and start server
 sub create_server {
-    my ($test_app) = @_;
+    my ($test_app, %opts) = @_;
     $test_app //= $app;
 
     my $server = PAGI::Server->new(
@@ -34,6 +35,7 @@ sub create_server {
         port             => 0,  # Random port
         quiet            => 1,
         shutdown_timeout => 1,  # Fast shutdown for tests
+        %opts,
     );
 
     $loop->add($server);
@@ -44,6 +46,7 @@ sub create_server {
 
 # Test 1: SSE response has correct Content-Type and events
 subtest 'SSE broadcaster streams events' => sub {
+    plan skip_all => 'the example uses Perl 5.40' unless $app;
     my $server = create_server();
     my $port = $server->port;
 
@@ -57,7 +60,7 @@ subtest 'SSE broadcaster streams events' => sub {
     );
 
     SKIP: {
-        skip "Cannot connect", 7 unless $sock;
+        skip "Cannot connect", 8 unless $sock;
 
         print $sock "GET / HTTP/1.1\r\n";
         print $sock "Host: 127.0.0.1:$port\r\n";
@@ -75,8 +78,7 @@ subtest 'SSE broadcaster streams events' => sub {
                 $response .= $buf;
             }
             $loop->loop_once(0.1);
-            # Check if we got all expected events
-            last if $response =~ /event: done/ && $response =~ /data: finished/;
+            last if $response =~ /\r\n0\r\n\r\n\z/;
         }
         close $sock;
 
@@ -87,6 +89,7 @@ subtest 'SSE broadcaster streams events' => sub {
         like($response, qr/event: tick.*data: 1/s, 'First tick event received');
         like($response, qr/event: tick.*data: 2/s, 'Second tick event received');
         like($response, qr/event: done.*data: finished/s, 'Done event received');
+        like($response, qr/\r\n0\r\n\r\n\z/, 'sse.close terminated the response');
     }
 
     $server->shutdown->get;
@@ -227,7 +230,7 @@ subtest 'SSE multi-line data formatting' => sub {
 
 # Test 4: SSE disconnect detection
 subtest 'SSE disconnect detection' => sub {
-    my $disconnect_received = 0;
+    my ($failure, $reason);
 
     my $test_app = async sub  {
         my ($scope, $receive, $send) = @_;
@@ -246,11 +249,10 @@ subtest 'SSE disconnect detection' => sub {
         # Send one event
         await $send->({ type => 'sse.send', event => 'test', data => 'hello' });
 
-        # Wait for disconnect
-        my $event = await $receive->();
-        if ($event->{type} eq 'sse.disconnect') {
-            $disconnect_received = 1;
-        }
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $failure = [($read->failure)[1,2]] if $read->is_failed;
+        $reason = $scope->{'pagi.connection'}->disconnect_reason;
     };
 
     my $server = create_server($test_app);
@@ -265,30 +267,35 @@ subtest 'SSE disconnect detection' => sub {
     );
 
     SKIP: {
-        skip "Cannot connect", 1 unless $sock;
+        skip "Cannot connect", 3 unless $sock;
 
         print $sock "GET / HTTP/1.1\r\n";
         print $sock "Host: 127.0.0.1:$port\r\n";
         print $sock "Accept: text/event-stream\r\n";
         print $sock "\r\n";
 
-        # Wait for event
+        # Drain the event so closing the socket signals EOF.
         $sock->blocking(0);
         my $deadline = time + 2;
-        while (time < $deadline) {
+        my $response = '';
+        while (time < $deadline && $response !~ /data: hello/) {
             $loop->loop_once(0.1);
+            my $buf;
+            $response .= $buf if sysread($sock, $buf, 4096);
         }
+        like($response, qr/data: hello/, 'the stream delivered data before the peer left');
 
         # Close connection abruptly
         close $sock;
 
         # Wait for disconnect to be detected
         $deadline = time + 2;
-        while (!$disconnect_received && time < $deadline) {
+        while (!defined($reason) && time < $deadline) {
             $loop->loop_once(0.1);
         }
 
-        ok($disconnect_received, 'SSE disconnect event received by app');
+        is($reason, 'client_closed', 'SSE scope recorded client loss');
+        is($failure, ['pagi.disconnected', $reason], 'SSE read failed with the scope reason');
     }
 
     $server->shutdown->get;
@@ -557,10 +564,11 @@ subtest 'SSE with POST method' => sub {
         $scope_type = $scope->{type};
         $scope_method = $scope->{method};
 
-        # Read POST body (sse.request event, like http.request)
-        my $event = await $receive->();
-        if ($event->{type} eq 'sse.request') {
-            $body_received = $event->{body} // '';
+        while (1) {
+            my $event = await $receive->();
+            die "Incomplete SSE request\n" unless $event->{type} eq 'sse.request';
+            $body_received .= $event->{body} // '';
+            last unless $event->{more};
         }
 
         await $send->({
@@ -574,30 +582,40 @@ subtest 'SSE with POST method' => sub {
         return;
     };
 
-    my $server = create_server($test_app);
+    my ($run, $state);
+    my $server = create_server(sub {
+        $state = $_[0]{'pagi.connection'};
+        return $run = $test_app->(@_);
+    });
     my $port = $server->port;
-
-    use IO::Socket::INET;
-    my $sock = IO::Socket::INET->new(
-        PeerAddr => '127.0.0.1',
-        PeerPort => $port,
-        Proto    => 'tcp',
-        Timeout  => 5,
-    );
-
-    SKIP: {
-        skip "Cannot connect", 4 unless $sock;
-
-        my $body = '{"query": "test data"}';
-        my $body_len = length($body);
-
+    my $body = '{"query": "test data"}';
+    for my $interrupt (0, 1) {
+        $body_received = '';
+        my $sock = IO::Socket::INET->new(
+            PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 5,
+        ) or die "connect: $!";
         print $sock "POST /stream HTTP/1.1\r\n";
         print $sock "Host: 127.0.0.1:$port\r\n";
         print $sock "Accept: text/event-stream\r\n";
         print $sock "Content-Type: application/json\r\n";
-        print $sock "Content-Length: $body_len\r\n";
-        print $sock "\r\n";
-        print $sock $body;
+        print $sock "Content-Length: " . length($body) . "\r\n\r\n";
+        print $sock substr($body, 0, 10);
+
+        my $until = time + 3;
+        $loop->loop_once(.01) until length($body_received) >= 10 || time >= $until;
+        is($body_received, substr($body, 0, 10), 'the first part arrived before the rest was sent');
+        ok(!$run->is_ready, 'the application is waiting for the rest');
+        if ($interrupt) {
+            close $sock;
+            $until = time + 3;
+            $loop->loop_once(.01) until $run->is_ready || time >= $until;
+            ok($run->is_failed, 'a partial upload failed at the pending receive');
+            is([($run->failure)[1,2]], ['pagi.disconnected', 'client_closed'], 'peer loss reached the caller')
+                if $run->is_failed;
+            ok(!$state->response_started, 'the application never echoed a partial body');
+            next;
+        }
+        print $sock substr($body, 10);
 
         $sock->blocking(0);
         my $response = '';
@@ -605,21 +623,129 @@ subtest 'SSE with POST method' => sub {
         while (time < $deadline) {
             my $buf;
             my $n = sysread($sock, $buf, 4096);
-            if (defined $n && $n > 0) {
-                $response .= $buf;
-            }
+            $response .= $buf if $n;
             $loop->loop_once(0.1);
-            last if $response =~ /event: echo/;
+            last if $response =~ /data: \Q$body\E/;
         }
         close $sock;
 
         is($scope_type, 'sse', 'POST request with Accept: text/event-stream gets sse scope');
         is($scope_method, 'POST', 'Method is preserved as POST');
         like($response, qr/HTTP\/1\.1 200/, 'SSE response is 200 OK');
-        like($response, qr/data: \{"query": "test data"\}/, 'POST body echoed in SSE event');
+        like($response, qr/data: \Q$body\E/, 'the complete POST body was echoed in the SSE event');
     }
 
     $server->shutdown->get;
+};
+
+subtest 'the broadcaster waits for middleware after the peer leaves' => sub {
+    plan skip_all => 'the example uses Perl 5.40' unless $app;
+    no warnings qw(redefine once);
+    local *Future::IO::sleep = sub { Future->done };
+    for my $audit_fails (0, 1) {
+        my ($conn, $run, $deferred, @sent, @errors);
+        my $audit = Future->new;
+        my $server = create_server(sub {
+            my ($scope, $receive, $send) = @_;
+            $conn = $scope->{'pagi.connection'};
+            return $run = $app->($scope, $receive, sub {
+                my ($event) = @_;
+                push @sent, $event->{data} // $event->{type};
+                my $write = $send->($event);
+                return $write->then(sub { $audit }) if @sent == 2;
+                $deferred = !$write->is_ready if $conn->disconnect_reason;
+                return $write;
+            });
+        }, logger => sub { push @errors, $_[0] if $_[0]{level} eq 'error' });
+
+        my $sock = IO::Socket::INET->new(
+            PeerAddr => '127.0.0.1', PeerPort => $server->port, Proto => 'tcp', Timeout => 5,
+        ) or die "connect: $!";
+        print $sock "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
+        $sock->blocking(0);
+        my $wire = '';
+        my $until = time + 3;
+        while (time < $until && $wire !~ /data: 1/) {
+            $loop->loop_once(.01);
+            my $n = sysread($sock, my $buf, 4096);
+            $wire .= $buf if $n;
+        }
+        like($wire, qr/data: 1/, 'the first tick reached the client before the audit finished');
+        close $sock;
+        $until = time + 3;
+        $loop->loop_once(.01) until $conn->disconnect_reason || time >= $until;
+        is($conn->disconnect_reason, 'client_closed', 'the peer left during the audit');
+        ok(!$run->is_ready && !$audit->is_ready, 'leaving did not cancel the audit');
+        if ($audit_fails) {
+            $audit->fail("late audit\n", 'audit', 'storage', 42);
+            is(\@sent, ['sse.start', '1'], 'nothing followed the failed audit');
+        } else {
+            $audit->done;
+            ok($deferred && !$run->is_ready, 'the handler awaited the late send');
+            is(\@sent, ['sse.start', '1', '2'], 'the next event failed before done or sse.close');
+        }
+        $until = time + 3;
+        $loop->loop_once(.01) until $run->is_ready || time >= $until;
+        ok($run->is_failed, 'the failure reached the caller');
+        if ($run->is_failed) {
+            my (undef, @failure) = $run->failure;
+            is(\@failure, $audit_fails ? ['audit', 'storage', 42] : ['pagi.disconnected', 'client_closed'],
+                'the original category and details survived');
+        }
+        $server->shutdown->get;
+        $loop->remove($server);
+        is(scalar @errors, $audit_fails, 'only the independent audit failure reached the error log');
+    }
+};
+
+subtest 'a job has independent SSE viewers and owns its own lifetime' => sub {
+    plan skip_all => 'the example uses Perl 5.40' if $] < 5.040;
+    local @INC = ("$FindBin::Bin/../examples/11-job-runner/lib", @INC);
+    require JobRunner::SSE;
+    my @removed;
+    no warnings qw(redefine once);
+    local *JobRunner::SSE::remove_job_subscriber = sub {
+        push @removed, $_[1];
+        JobRunner::Queue::remove_job_subscriber(@_);
+    };
+    my $viewer = JobRunner::SSE::handler();
+    my $id = JobRunner::Queue::create_job('countdown', {});
+    my (@connections, @runs, @seen);
+    my $gate = Future->new;
+    for my $i (0 .. 2) {
+        my $conn = $connections[$i] = PAGI::Server::ConnectionState->new;
+        $runs[$i] = $viewer->({type => 'sse', path => "/api/jobs/$id/progress", 'pagi.connection' => $conn},
+            sub { die 'unexpected read' }, sub {
+                my $event = $_[0]{event} // $_[0]{type};
+                push @{$seen[$i]}, $event;
+                return $gate if $i == 1 && $event eq 'progress';
+                return Future->done;
+            });
+    }
+    $connections[0]->_mark_disconnected('client_closed', undef, 1);
+    ok($runs[0]->is_done, 'on_end woke the idle viewer');
+    JobRunner::Queue::update_progress($id, 50, 'halfway');
+    $connections[1]->_mark_disconnected('client_closed', undef, 1);
+    JobRunner::Queue::complete_job($id, {});
+    is($seen[0], [qw(sse.start status)], 'the departed viewer received no updates');
+    ok(!$runs[1]->is_ready && !$gate->is_ready, 'the interrupted viewer still owns its send');
+    is($seen[1], [qw(sse.start status progress)], 'no next event while its send is pending');
+    is($seen[2], [qw(sse.start status progress complete sse.close)], 'the other viewer saw the whole job');
+    ok($runs[2]->is_done, 'the job ended the subscription');
+    is(scalar @removed, 2, 'the idle and finished viewers both unsubscribed');
+    $gate->fail("late audit\n", 'audit', 'storage', 42);
+    ok($runs[1]->is_failed, 'a late independent failure survived cleanup');
+    is([($runs[1]->failure)[1..3]], ['audit', 'storage', 42], 'including every detail') if $runs[1]->is_failed;
+    is(scalar @removed, 3, 'the interrupted viewer also unsubscribed after the audit');
+    my %released = map { $_ => 1 } @removed;
+    is(scalar keys %released, 3, 'each viewer released its own subscription');
+
+    my @refusal;
+    my $refused = $viewer->({type => 'sse', path => '/api/jobs/999999/progress'},
+        sub { die 'unexpected read' }, sub { push @refusal, $_[0]; Future->done });
+    ok($refused->is_done, 'a missing job got a complete response');
+    is([map { $_->{type} } @refusal], [qw(http.response.start http.response.body)], 'refusal used HTTP');
+    is($refusal[0]{status}, 404, 'the refusal identified a missing job');
 };
 
 done_testing;

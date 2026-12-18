@@ -1,20 +1,23 @@
 # 02 – Streaming Response with Disconnect Handling
 
 The [handler](app.pl) starts the response immediately. It sends three
-chunks with `more => 1`, ends the body with `more => 0` and sends the
-advertised `x-stream-complete` trailer.
+chunks one second apart. The third carries `more => 0`, then the
+handler sends the advertised `x-stream-complete` trailer.
 
 ## What if the client leaves?
 
-The handler checks `$scope->{'pagi.connection'}->is_connected` without
-reading the request body. If the client leaves during a one-second
-pause, the handler lets the pause finish and skips the next send.
-It awaits each send in full so a middleware failure still reaches the
-caller. It checks again after the final body event before sending trailers.
+The handler registers `on_disconnect` to log the departure without reading
+the request body. A client can leave during a one-second pause. The timer
+finishes and the next `await $send->(...)` fails with `pagi.disconnected`.
+The handler stops there, before it can send the trailer.
+
+Each send waits for its middleware too. If an audit fails after the
+client leaves, the caller still sees that error.
 
 ## Quick Start
 
-Run from the PAGI-Server root with `Future::IO` installed.
+Run from the PAGI-Server root with Perl 5.40 or newer and `Future::IO`
+installed. The example assumes PAGI Core 0.7 and WWW 0.8.
 
 ```bash
 perl -Ilib bin/pagi-server --app examples/02-streaming-response/app.pl --port 5000

@@ -29,7 +29,8 @@ A real-time job queue dashboard demonstrating PAGI's async capabilities with HTT
 
 ## Running
 
-From the PAGI root directory:
+Use Perl 5.40 or newer and a server implementing PAGI Core 0.7 and WWW 0.8.
+Run the following command from the PAGI-Server root directory.
 
 ```bash
 perl -Ilib -Iexamples/11-job-runner/lib bin/pagi-server \
@@ -37,6 +38,15 @@ perl -Ilib -Iexamples/11-job-runner/lib bin/pagi-server \
 ```
 
 Then open http://localhost:5001 in your browser.
+
+## When a viewer leaves
+
+Each [progress stream](lib/JobRunner/SSE.pm) subscribes to one job. A queue
+notification wakes its handler, which awaits each send in order. When a
+viewer leaves while the job is quiet, `on_end` wakes that handler so it can
+remove its subscription. If a send is in progress, the handler waits for
+the result and removes the subscription before propagating any failure.
+The job keeps running for its other viewers.
 
 ## Features
 

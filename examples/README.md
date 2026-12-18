@@ -3,7 +3,8 @@
 This directory contains progressively more advanced PAGI examples. Each subdirectory is prefixed with a two-digit number so you can follow along in order.
 
 ## Requirements
-- Perl 5.24+ with `Future::AsyncAwait`
+- Perl 5.24+ with `Future::AsyncAwait`. Examples 02, 05 and 11 use Perl 5.40 signatures
+  and require a server implementing PAGI Core 0.7 and WWW 0.8.
 - For timers/sleeps: `Future::IO` (loop-agnostic)
 - Run examples with: `pagi-server examples/01-hello-http/app.pl --port 5000`
 - One exception: `13-custom-logging` is a runner script, run with `perl` — the

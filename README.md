@@ -15,6 +15,11 @@ callback, and a `send` callback. See the
 [PAGI distribution](https://github.com/jjn1056/pagi) for the specification
 itself.
 
+This development version implements **PAGI Core 0.7** and **WWW 0.8**.
+Lifespan stays at 0.3. Applications and middleware built for WWW 0.8
+need a server that implements it. There is no runtime negotiation.
+See [Upgrading PAGI-Server](UPGRADING.md) before switching.
+
 ## Features
 
 - **HTTP/1.1** — full support including chunked encoding, trailers, and
@@ -168,6 +173,20 @@ chunk lengths, not body limits or backpressure watermarks. See
 `perldoc PAGI::Server` (`read_buffer_size` / `write_buffer_size`)
 for examples and tradeoffs.
 
+## When the client leaves
+
+Await each read and write. If the client leaves during an upload, the
+affected HTTP or SSE receive fails. If the client leaves during a response,
+the first interrupted send fails, including on a WebSocket. The Future's
+category is `pagi.disconnected` and its first detail is the scope's
+`disconnect_reason`. An ordinary client departure needs no error response.
+
+To wait for the end without reading input, a listener can use
+`await $scope->{'pagi.connection'}->end_future`. The result is the
+reason on an abnormal end and `undef` on a clean one. An application
+waiting on its own subscription must arrange to wake that reader and
+await cleanup. See [ConnectionState](lib/PAGI/Server/ConnectionState.pm).
+
 ## Examples
 
 The [`examples/`](examples/) directory contains progressively more advanced,
@@ -176,6 +195,12 @@ request-body draining, a WebSocket echo server, an SSE broadcaster,
 lifespan/shared-state, extension-aware streaming, TLS introspection, a job
 runner, UTF-8 handling, and a backpressure test harness. Each has its own
 `README.md`. Start with [`examples/01-hello-http`](examples/01-hello-http/).
+
+The [streaming response](examples/02-streaming-response/),
+[SSE broadcaster](examples/05-sse-broadcaster/) and
+[job runner](examples/11-job-runner/) use Perl 5.40 signatures.
+The job runner shows how a viewer can leave while the job and its
+other viewers carry on.
 
 ## Documentation
 
@@ -187,6 +212,7 @@ runner, UTF-8 handling, and a backpressure test harness. Each has its own
   server orchestration.
 - [`PAGI::Server::Compliance`](lib/PAGI/Server/Compliance.pod) — HTTP/WebSocket
   compliance and the built-in security defenses.
+- [`UPGRADING.md`](UPGRADING.md) — changes for existing applications.
 - [`Changes`](Changes) — release history.
 - [`SECURITY.md`](SECURITY.md) — how to report security issues.
 

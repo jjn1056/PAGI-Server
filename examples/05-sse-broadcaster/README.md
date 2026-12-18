@@ -5,15 +5,19 @@ and a `done` event, then ends the stream with `sse.close`.
 
 ## What if the client leaves?
 
-The handler checks `$scope->{'pagi.connection'}->is_connected` before
-each pause and again before sending. If the client leaves during a pause, the
-handler lets the timer finish and returns without another event or
-`sse.close`. It awaits any send already in progress, including work
-done by middleware. It never needs a second task to read `$receive`.
+The handler lets the one-second timer finish. If the client left during
+the pause, the next send fails with `pagi.disconnected`. The handler stops
+there, so it never issues `sse.close` for an interrupted stream. It awaits
+any send already in progress, including work done by middleware.
+
+A quiet job can take much longer than a second to produce its next update.
+The [job runner](../11-job-runner/lib/JobRunner/SSE.pm) uses `on_end` to
+wake an idle subscriber as soon as its scope ends.
 
 ## Quick Start
 
-Run from the PAGI-Server root. Install `Future::IO` for one-second pauses.
+Run from the PAGI-Server root with Perl 5.40 or newer and a server that
+implements PAGI Core 0.7 and WWW 0.8. Install `Future::IO` for one-second pauses.
 Without it, the handler sends all three events immediately.
 
 ```bash

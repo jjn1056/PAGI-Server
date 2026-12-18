@@ -1,16 +1,11 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 
 # Without Future::IO, send the events back to back.
 my $has_timer = eval { require Future::IO; 1 };
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
-    my $conn = $scope->{'pagi.connection'};
-    return unless $conn->is_connected;
 
     await $send->({
         type    => 'sse.start',
@@ -25,16 +20,12 @@ async sub app {
     );
 
     for my $msg (@events) {
-        return unless $conn->is_connected;
-        if ($has_timer) {
-            await Future::IO->sleep(1);
-            return unless $conn->is_connected;
-        }
+        await Future::IO->sleep(1) if $has_timer;
         await $send->({ type => 'sse.send', %$msg });
     }
 
-    # Only a completed stream gets a close event.
-    await $send->({ type => 'sse.close' }) if $conn->is_connected;
+    # Only a complete stream gets a close event.
+    await $send->({ type => 'sse.close' });
 }
 
-\&app;  # Return coderef when loaded via do
+\&app;
