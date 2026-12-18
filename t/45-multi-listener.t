@@ -2,7 +2,7 @@
 use strict;
 use warnings;
 use Test2::V0;
-use File::Temp qw(tmpnam);
+use File::Temp qw(tempdir);
 use IO::Async::Loop;
 use IO::Socket::UNIX;
 use IO::Socket::INET;
@@ -15,7 +15,8 @@ use PAGI::Server;
 
 subtest 'TCP + Unix socket simultaneously (single worker)' => sub {
     my $loop = IO::Async::Loop->new;
-    my $socket_path = tmpnam() . '.sock';
+    # Seeded parallel tests can choose the same tmpnam and unlink a live socket.
+    my $socket_path = tempdir(CLEANUP => 1) . '/listener.sock';
 
     my @captured_scopes;
     my $app = async sub {
