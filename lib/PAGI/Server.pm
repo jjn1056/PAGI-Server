@@ -5463,7 +5463,8 @@ sub _compile_access_log_format {
     }
 
     # Resolve preset names
-    if (exists $ACCESS_LOG_PRESETS{$format}) {
+    my $preset = exists $ACCESS_LOG_PRESETS{$format};
+    if ($preset) {
         $format = $ACCESS_LOG_PRESETS{$format};
     }
 
@@ -5533,7 +5534,9 @@ sub _compile_access_log_format {
     # Build a single closure from fragments
     return sub {
         my ($info) = @_;
-        return join('', map { ref $_ ? $_->($info) : $_ } @fragments);
+        my $line = join('', map { ref $_ ? $_->($info) : $_ } @fragments);
+        $line .= " disconnect_reason=$info->{disconnect_reason}" if $preset && $info->{disconnect_reason};
+        return $line;
     };
 }
 
@@ -5560,6 +5563,7 @@ sub _access_log_atom {
         },
         H => sub { 'HTTP/' . ($_[0]->{http_version} // '1.1') },
         s => sub { $_[0]->{status} // '-' },
+        X => sub { $_[0]->{disconnect_reason} // '-' },
         b => sub {
             my $size = $_[0]->{size} // 0;
             $size ? $size : '-';
@@ -5801,6 +5805,14 @@ takes no atoms; see L</access_log_format>.
 =item C<%b> - Response body size in bytes (C<-> if zero)
 
 =item C<%B> - Response body size in bytes (C<0> if zero)
+
+=item C<%X> - Disconnect reason (C<-> for a clean end)
+
+The text presets append C<disconnect_reason=...> on interruption.
+The JSON preset includes C<disconnect_reason> for those requests.
+A request interrupted before response start has no status (C<-> in
+text, C<null> in JSON). The byte count describes server output. It
+cannot establish how many bytes the peer received.
 
 =item C<%d> - Duration in seconds with 3 decimal places (e.g., C<0.123>)
 

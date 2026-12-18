@@ -154,18 +154,17 @@ subtest 'SSE idle timeout cancels the pending read' => sub {
 
 subtest 'http: a bare send under backpressure settles when the client leaves' => sub {
     my ($sent, $last, $since) = (0, -1, time);
-    my ($stop, $done, $pending);
+    my ($conn, $pending);
     my $server = start_server(async sub {
         my ($scope, $receive, $send) = @_;
         die "unsupported scope\n" unless $scope->{type} eq 'http';
-        my $conn = $scope->{'pagi.connection'};
+        $conn = $scope->{'pagi.connection'};
         await $send->({type => 'http.response.start', status => 200, headers => []});
-        while (!$stop && $conn->is_connected) {
+        while ($conn->is_connected) {
             ++$sent;
             $pending = $send->({type => 'http.response.body', body => 'x' x 1024, more => 1});
             await $pending;
         }
-        $done = 1;
     });
     my $sock = connect_client($server, $REQUEST{http});
     ok pump_until(sub {
@@ -173,9 +172,10 @@ subtest 'http: a bare send under backpressure settles when the client leaves' =>
         return $pending && !$pending->is_ready && time - $since > 0.5;
     }, 15), 'a held send';
     close $sock;
-    ok pump_until(sub { $done }), 'producer resumed after disconnect';
-    $stop = 1;
-    ok $pending->is_done, 'bare send settled successfully';
+    ok pump_until(sub { $pending->is_ready }), 'held send settled';
+    ok $pending->is_failed, 'bare send failed';
+    is [($pending->failure)[1,2]], ['pagi.disconnected', $conn->disconnect_reason],
+        'the reason is the one recorded for this socket';
     stop_server($server);
 };
 

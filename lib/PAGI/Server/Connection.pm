@@ -1189,6 +1189,7 @@ sub _h2_on_body {
             $self->_h2_mark_stream_closed($stream);
             $stream->{connection_state}->_mark_disconnected('body_too_large', $detail)
                 if $stream->{connection_state};
+            $self->_h2_log_stream($stream);
             # No flush here — _h2_process_data flushes after feed() returns
             $self->_h2_resolve_stream_drain_waiters($stream);
             $self->_h2_resolve_stream_trailer_wait($stream);
@@ -1486,6 +1487,15 @@ sub _wake_receive_pending {
 # One access record for an HTTP/2 stream, from its request pseudo-headers and
 # the facts gathered while it ran. A stream that never sent a status logs '-'
 # (null in JSON): the client reset it, or the connection ended, first.
+# A reset and whole-socket teardown can both visit the same stream.
+sub _h2_log_stream {
+    my ($self, $stream) = @_;
+    my $access = delete $stream->{access} or return;
+    my $state = $stream->{connection_state};
+    $access->{disconnect_reason} = $state->disconnect_reason if $state;
+    $self->_h2_write_access_log($stream->{pseudo}, $stream->{headers}, $access);
+}
+
 sub _h2_write_access_log {
     my ($self, $pseudo, $headers, $access) = @_;
     my ($path, $query) = split /\?/, ($pseudo->{':path'} // '/'), 2;
@@ -1494,6 +1504,7 @@ sub _h2_write_access_log {
         path            => $path,
         query           => $query,
         http_version    => '2',
+        disconnect_reason => $access->{disconnect_reason},
         status          => $access->{status} // '-',
         size            => $access->{size} // 0,
         duration        => tv_interval($access->{start}),
@@ -1527,10 +1538,6 @@ sub _h2_on_close {
     # app's async sub synchronously), so it needs a fact that flips true
     # HERE, not one that only becomes true once the deferred delete runs.
     $self->_h2_mark_stream_closed($stream);
-
-    # The stream's one access record; deleting the facts makes it once only.
-    $self->_h2_write_access_log($stream->{pseudo}, $stream->{headers}, delete $stream->{access})
-        if $stream->{access};
 
     # This stream is going away one way or another -- stop its keepalive
     # (and, for SSE, idle) timers so they don't fire (or leak) after the
@@ -1602,6 +1609,7 @@ sub _h2_on_close {
 
     # HTTP and SSE readers observe the scope directly. A WebSocket
     # reader also needs the peer's Close code and reason.
+    $self->_h2_log_stream($stream);
     $self->_h2_end_ws_stream($stream)
         if $stream->{is_websocket} && !_h2_refusal_complete($stream);
     $self->_h2_wake_pending($stream);
@@ -1675,7 +1683,7 @@ sub _h2_dispatch_stream {
         eval {
             await $weak_self->{app}->($scope, $receive, $send);
         };
-        my $error = $@;
+        my $error = $@ && $self->_application_error($scope, $@);
 
         # The boundary HTTP/1.1 has had all along, now around HTTP/2's own
         # dispatch tail: everything from here on is the SERVER's code, the
@@ -5170,7 +5178,6 @@ sub _enter_ws_h1_closing_phase {
 sub _resolve_h1_ws_closing {
     my ($self, $reason, %opt) = @_;
     unless ($self->{_ws_closing_finished}++) {
-        $self->_write_access_log;
         $self->{server}->_on_request_complete if $self->{server};
     }
     $self->_handle_disconnect_and_close($reason, %opt);
@@ -5578,6 +5585,31 @@ sub _is_sse_request {
     return _accept_signals_sse($request->{headers});
 }
 
+# Only a failure from this scope's interrupted I/O belongs to the transport.
+# A handler or cleanup can still fail independently after that end.
+sub _application_error {
+    my ($self, $scope, $error) = @_;
+    my $reason = $scope->{'pagi.connection'}->disconnect_reason;
+    return $error unless defined $reason && Scalar::Util::blessed($error)
+        && $error->isa('Future::Exception') && ($error->category // '') eq 'pagi.disconnected';
+    my ($cause) = $error->details;
+    return $error unless defined $cause && $cause eq $reason;
+    $self->_log(warn => "PAGI $scope->{type} I/O interrupted: $reason")
+        unless $reason eq 'client_closed';
+    return;
+}
+
+# The transport has already recorded this request. There is no response
+# to repair, even if the application reports a separate error.
+sub _h1_ended {
+    my ($self, $scope, $error) = @_;
+    return unless $scope->{'pagi.connection'}->disconnect_reason;
+    $self->_log(error => "PAGI application error after scope end ($scope->{type}): $error")
+        if $error;
+    $self->{server}->_on_request_complete if $self->{server} && !$self->{_ws_closing_finished};
+    return 1;
+}
+
 async sub _handle_request {
     my ($self, $request) = @_;
 
@@ -5588,7 +5620,7 @@ async sub _handle_request {
     eval {
         await $self->{app}->($scope, $receive, $send);
     };
-    my $error = $@;
+    my $error = $@ && $self->_application_error($scope, $@);
 
     # The boundary HTTP/2's dispatch tail has, for the reason HTTP/1.1 has
     # needed it all along: Future::AsyncAwait runs this sub synchronously only
@@ -5603,6 +5635,7 @@ async sub _handle_request {
     # inside an eval BLOCK leaves the eval rather than the sub, which would
     # make the or-block fire on every early return with $@ empty.
     eval {
+        return if $self->_h1_ended($scope, $error);
         if ($error) {
             # Delivery defines completion (Www.pod:1156-1165): if the terminal
             # response event already went out, an exception thrown afterward is
@@ -6426,15 +6459,15 @@ sub _write_access_log {
     my ($self) = @_;
 
     return unless $self->{access_log};
-    return unless $self->{current_request};
-
-    my $request = $self->{current_request};
+    my $request = delete $self->{current_request} or return;
+    my $state = $self->{current_connection_state};
 
     $self->_emit_access_record(
         method          => $request->{method} // '-',
         path            => $request->{raw_path} // '/',
         query           => $request->{query_string},
         http_version    => $request->{http_version} // '1.1',
+        disconnect_reason => $state && $state->disconnect_reason,
         status          => $self->{response_status} // '-',
         size            => $self->{_response_size} // 0,
         duration        => $self->{request_start} ? tv_interval($self->{request_start}) : 0,
@@ -6475,7 +6508,8 @@ sub _emit_access_record {
         my $path = $info->{path};
         my $query = $info->{query};
         $path .= "?$query" if defined $query && length $query;
-        print {$self->{access_log}} "$info->{client_ip} - - [$info->{timestamp}] \"$info->{method} $path\" $info->{status} $info->{duration}s\n";
+        my $end = $info->{disconnect_reason} ? " disconnect_reason=$info->{disconnect_reason}" : '';
+        print {$self->{access_log}} "$info->{client_ip} - - [$info->{timestamp}] \"$info->{method} $path\" $info->{status} $info->{duration}s$end\n";
     }
 }
 
@@ -6685,9 +6719,12 @@ sub _handle_disconnect {
                     $stream->{connection_state}->_mark_disconnected(
                         $self->_end_reason($stream), $self->_end_detail($stream), $sync);
                 }
+                $self->_h2_log_stream($stream);
             }
         }
     }
+
+    $self->_write_access_log unless $self->{is_h2};
 
     # Cancel any pending drain waiters (backpressure) AFTER connection state
     # is marked above: resolving a parked waiter can synchronously resume an
@@ -6980,7 +7017,6 @@ sub _handle_disconnect_and_close {
 sub _end_scope {
     my ($self, $reason, %opt) = @_;
 
-    $self->_write_access_log;
     $self->{server}->_on_request_complete if $self->{server};
     $self->_handle_disconnect_and_close($reason, %opt);
     return;
@@ -7165,12 +7201,13 @@ async sub _handle_sse_request {
     eval {
         await $self->{app}->($scope, $receive, $send);
     };
-    my $error = $@;
+    my $error = $@ && $self->_application_error($scope, $@);
 
     # The boundary _handle_request's tail has, for the same reason and caught
     # the same way: this tail also resumes on the event loop's stack once the
     # application suspends, and its Future is adopted by the same call.
     eval {
+        return if $self->_h1_ended($scope, $error);
         if ($error) {
             $app_error = $error;
             $self->_log(error => "PAGI application error (SSE): $error");
@@ -7753,12 +7790,13 @@ async sub _handle_websocket_request {
     eval {
         await $self->{app}->($scope, $receive, $send);
     };
-    my $error = $@;
+    my $error = $@ && $self->_application_error($scope, $@);
 
     # The boundary _handle_request's tail has, for the same reason and caught
     # the same way: this tail also resumes on the event loop's stack once the
     # application suspends, and its Future is adopted by the same call.
     eval {
+        return if $self->_h1_ended($scope, $error);
         my $app_failed = 0;
         if ($error) {
             $self->_log(error => "PAGI application error (WebSocket): $error");
@@ -8681,7 +8719,6 @@ async sub _send_file_response {
     # of the file SHOULD send zero bytes rather than fail the response.
     $length = 0 if $length < 0;
 
-    $self->{_response_size} += $length;
 
 
     if ($self->{sync_file_threshold} > 0 && $length <= $self->{sync_file_threshold}) {
@@ -8693,6 +8730,7 @@ async sub _send_file_response {
         close $fh;
 
         die "Failed to read file $file: $!" unless defined $bytes_read;
+        $self->{_response_size} += $bytes_read;
 
         if ($chunked) {
             # A zero-length body IS the terminator chunk -- writing a
@@ -8719,6 +8757,7 @@ async sub _send_file_response {
             sub {
                 my ($chunk) = @_;
                 die $FILE_CLIENT_GONE if $self->{closed};
+                $self->{_response_size} += length $chunk;
                 if ($chunked) {
                     my $len = sprintf("%x", length($chunk));
                     $self->_write_out("$len\r\n$chunk\r\n");

@@ -195,6 +195,9 @@ sub compile_and_format {
 
 subtest 'Format compiler: individual atoms' => sub {
     is(compile_and_format('%h'), '192.168.1.1', '%h returns client IP');
+    is(compile_and_format('%X'), '-', 'clean end');
+    like(compile_and_format('clf', disconnect_reason => 'client_closed'),
+        qr/ disconnect_reason=client_closed$/, 'interrupted default format');
     is(compile_and_format('%s'), '200', '%s returns status code');
     is(compile_and_format('%r'), 'GET /test/path?foo=bar HTTP/1.1', '%r returns full request line with query');
     is(compile_and_format('%m'), 'GET', '%m returns method');
