@@ -16,19 +16,18 @@ BEGIN {
 }
 
 # ============================================================
-# Test: RST_STREAM settles pending I/O (spec 0.5 / Www 0.4)
+# Test: RST_STREAM settles pending I/O (Core 0.7 / WWW 0.8)
 # ============================================================
 # The spec maps RST_STREAM to the standard abnormal-disconnect transition
 # for that stream's scope. Pinned here, end-to-end over a real nghttp2
 # client session:
 # 1. A send Future parked on the stream (flow-control window exhausted, no
-#    client WINDOW_UPDATEs) settles by RESOLVING when the client resets the
-#    stream -- never fails, never hangs.
+#    client WINDOW_UPDATEs) fails when the client resets the stream.
 # 2. The resumed coroutine observes is_connected() false with the reason
 #    set, and on_disconnect fired outside the application send call frame.
 # 3. The application Future is NOT cancelled: post-disconnect cleanup that
 #    must be resumed by the event loop still runs to completion.
-# 4. A receive Future pending at RST_STREAM resolves with http.disconnect.
+# 4. A receive Future pending at RST_STREAM fails with the same reason.
 #
 # h1/WebSocket/SSE settlement coverage lives in
 # t/61-pending-io-at-disconnect.t.
@@ -190,12 +189,9 @@ subtest 'RST_STREAM settles a parked send; cleanup still runs' => sub {
             my $f = $send->({ type => 'http.response.body', body => $chunk, more => 1 });
             $in_send_frame = 0;
             my $ok = eval { await $f; 1 };
+            $obs{completed}++ if $ok;
             unless ($ok) {
-                $obs{send_failed} = "$@";
-                last;
-            }
-            $obs{completed}++;
-            if (!$conn->is_connected && !$obs{resumed}) {
+                $obs{failure} = [($f->failure)[1,2]];
                 $obs{resumed} = {
                     connected => $conn->is_connected ? 1 : 0,
                     reason    => $conn->disconnect_reason,
@@ -245,8 +241,7 @@ subtest 'RST_STREAM settles a parked send; cleanup still runs' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after RST_STREAM (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{failure}, ['pagi.disconnected', $obs{resumed}{reason}], 'parked send failed with the scope reason');
     ok($obs{resumed}, 'application resumed from the parked send and observed disconnect');
     is($obs{resumed}{connected}, 0, 'resumed coroutine sees is_connected false');
     is($obs{resumed}{reason}, 'client_closed', 'RST_STREAM reports client_closed');
@@ -414,7 +409,7 @@ for my $more (0, 1) {
                 await $send->({ type => 'http.response.start', status => 200, headers => [] });
                 await $send->({ type => 'http.response.body', body => ('a' x 131072), more => 1 });
                 $blocked = $send->({ type => 'http.response.body', body => 'last', more => $more });
-                await $blocked;
+                await Future->wait_all($blocked);
                 $returned = 1;
             };
             my $server = create_test_server(app => $app,
@@ -435,7 +430,9 @@ for my $more (0, 1) {
             $client->submit_rst_stream($id, $code);
             $sibling = $client->submit_request(%get, path => '/other');
             $sock->syswrite($client->mem_send);
-            ok(pump_until(sub { $returned }, 3), 'WWW 0.7 releases the blocked send');
+            ok(pump_until(sub { $returned }, 3), 'reset releases the blocked send');
+            is([$blocked->is_failed ? ($blocked->failure)[1,2] : ()],
+                ['pagi.disconnected', 'client_closed'], 'interrupted write reports reset');
             is($state->disconnect_reason, 'client_closed', 'the peer ended this stream');
             ok(!$state->response_complete, 'the response did not finish');
             is($entry->{send_queue_bytes}, $bytes, 'no bytes enqueued after reset');

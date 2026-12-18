@@ -1,11 +1,11 @@
 #!/usr/bin/env perl
 
 # =============================================================================
-# Test: Settlement of pending I/O at disconnect (spec 0.5 / Www 0.4)
+# Test: Settlement of pending I/O at disconnect (Core 0.7 / WWW 0.8)
 #
 # Pins the now-normative contract end-to-end over real sockets:
 # 1. A send Future parked on backpressure when the client disconnects
-#    settles by RESOLVING successfully -- never fails, never hangs.
+#    fails with the reason recorded on the scope.
 # 2. The resumed coroutine observes the connection-state transition already
 #    complete: is_connected() false, disconnect_reason() set (Www.pod
 #    State Transition Order invariant).
@@ -85,10 +85,10 @@ sub shutdown_server {
 }
 
 # =============================================================================
-# 1. HTTP: parked send resolves; state updated on resume; callback context
+# 1. HTTP: parked send fails; state updated on resume; callback context
 # =============================================================================
 
-subtest 'h1 http: parked send resolves at abrupt disconnect' => sub {
+subtest 'h1 http: parked send fails at abrupt disconnect' => sub {
     my %obs = (started => 0, completed => 0, cb_count => 0);
     my $chunk = 'x' x 65536;
 
@@ -117,12 +117,9 @@ subtest 'h1 http: parked send resolves at abrupt disconnect' => sub {
             my $f = $send->({ type => 'http.response.body', body => $chunk, more => 1 });
             $in_send_frame = 0;
             my $ok = eval { await $f; 1 };
+            $obs{completed}++ if $ok;
             unless ($ok) {
-                $obs{send_failed} = "$@";
-                last;
-            }
-            $obs{completed}++;
-            if (!$conn->is_connected && !$obs{resumed}) {
+                $obs{failure} = [($f->failure)[1,2]];
                 # The invariant under test: by the time the awaiting
                 # coroutine resumes, the transition is already complete.
                 $obs{resumed} = {
@@ -168,8 +165,7 @@ subtest 'h1 http: parked send resolves at abrupt disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after disconnect (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{failure}, ['pagi.disconnected', $obs{resumed}{reason}], 'parked send failed with the scope reason');
     ok($obs{resumed}, 'application resumed from the parked send and observed disconnect');
     is($obs{resumed}{connected}, 0, 'resumed coroutine sees is_connected false');
     like($obs{resumed}{reason}, qr/^(client_closed|write_error|read_error)$/,
@@ -222,10 +218,10 @@ subtest 'h1 http: pending receive fails on client loss' => sub {
 };
 
 # =============================================================================
-# 3. WebSocket: parked send resolves; disconnect reported via receive
+# 3. WebSocket: parked send fails; disconnect reported via receive
 # =============================================================================
 
-subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
+subtest 'websocket: parked send fails at abrupt disconnect' => sub {
     my %obs = (started => 0, completed => 0);
     my $payload = 'w' x 16384;
 
@@ -244,7 +240,9 @@ subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
                 1;
             };
             unless ($ok) {
-                $obs{send_failed} = "$@";
+                my $error = $@;
+                $obs{send_failure} = [$error->category, $error->details];
+                $obs{reason} = $scope->{'pagi.connection'}->disconnect_reason;
                 last;
             }
             $obs{completed}++;
@@ -294,8 +292,7 @@ subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after disconnect (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked websocket send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{send_failure}, ['pagi.disconnected', $obs{reason}], 'parked send failed with the scope reason');
     is($obs{disconnect_type}, 'websocket.disconnect',
         'receive reported websocket.disconnect');
     is($obs{disconnect_code}, 1006, 'abnormal closure reports code 1006');
@@ -304,10 +301,10 @@ subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
 };
 
 # =============================================================================
-# 4. SSE: parked send resolves; disconnect reported via receive
+# 4. SSE: parked send fails; disconnect reported via receive
 # =============================================================================
 
-subtest 'sse: parked send resolves at abrupt disconnect' => sub {
+subtest 'sse: parked send fails at abrupt disconnect' => sub {
     my %obs = (started => 0, completed => 0);
     my $payload = 's' x 16384;
 
@@ -324,7 +321,9 @@ subtest 'sse: parked send resolves at abrupt disconnect' => sub {
                 1;
             };
             unless ($ok) {
-                $obs{send_failed} = "$@";
+                my $error = $@;
+                $obs{send_failure} = [$error->category, $error->details];
+                $obs{reason} = $scope->{'pagi.connection'}->disconnect_reason;
                 last;
             }
             $obs{completed}++;
@@ -370,8 +369,7 @@ subtest 'sse: parked send resolves at abrupt disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after disconnect (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked sse send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{send_failure}, ['pagi.disconnected', $obs{reason}], 'parked send failed with the scope reason');
     is($obs{failure}, ['pagi.disconnected', $obs{disconnect_reason}], 'first SSE receive fails after peer loss');
     like($obs{disconnect_reason}, qr/^(client_closed|write_error|read_error|write_timeout)$/,
         'the scope records a standard reason');

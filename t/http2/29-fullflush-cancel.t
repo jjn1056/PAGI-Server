@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -272,28 +273,8 @@ like( $Flush::UNADV_ERR, qr/Extension not enabled: fullflush/,
 # ============================================================
 # Task 5: cancellation safety during h2 file transfers (design section 8.5)
 # ============================================================
-# Pins the observable contract for a client RST_STREAM mid-file-transfer:
-# no "PAGI application error" log, no synthesized 500, the app's send
-# Future ends quietly, and the server stays healthy (a fresh request on a
-# new connection still works). Also specifically provokes the race carried
-# from Task 2's review: _h2_on_close's drain-waiter release
-# (_h2_resolve_stream_drain_waiters) and its h2_streams deletion are BOTH
-# deferred via loop->later in FIFO order, so a producer resumed by the
-# waiter release can observe the dying stream as still present in
-# h2_streams (its post-await re-check in $emit_chunk passes) and call
-# resume_stream/_h2_write_pending on a stream nghttp2 already closed.
-#
-# This file's provocation (poll h2_streams for a non-empty
-# stream_drain_waiters right before the RST, so the reset is guaranteed to
-# land inside the blocked await -- see $drain_blocked below) DOES reach
-# that exact window every run. It turns out harmless: Net::HTTP2::nghttp2's
-# resume_data() XS wrapper only croaks for nghttp2 return codes other than
-# NGHTTP2_ERR_INVALID_ARGUMENT (nghttp2.xs, resume_data), and a resume on an
-# already-RST'd/removed stream is precisely that code -- so the stale
-# resume_stream/_h2_write_pending call silently no-ops instead of raising.
-# No fix to Connection.pm was needed; this test pins the resulting
-# behavior (and would catch a regression if a future nghttp2 binding
-# upgrade changed that tolerance).
+# A client reset while the file pump waits for drain must fail the send
+# without leaking stream state or replacing the response already started.
 
 use constant H2_CANCEL_CODE => 8;   # RST_STREAM error code CANCEL (RFC 9113)
 
@@ -316,11 +297,6 @@ binmode $cancel_fh;
 print $cancel_fh $cancel_pattern;
 close $cancel_fh;
 
-# Mirrors Connection.pm's private $STREAM_GONE sentinel string exactly, so
-# the app can tell the "quiet abort" path apart from a real error without
-# reaching into server internals.
-my $STREAM_GONE_TEXT = "PAGI::h2 stream gone\n";
-
 my $slow_file_app = async sub {
     my ($scope, $receive, $send) = @_;
     die "unsupported scope" if $scope->{type} ne 'http';
@@ -334,11 +310,9 @@ my $slow_file_app = async sub {
     }
     await $send->({ type => 'http.response.start', status => 200,
                      headers => [['content-type','application/octet-stream']] });
-    $Cancel::RESULT = do {
-        local $@;
-        eval { await $send->({ type => 'http.response.body', file => $cancel_file }) };
-        $@ ? ($@ eq $STREAM_GONE_TEXT ? 'quiet' : "err:$@") : 'resolved';
-    };
+    my $write = $send->({ type => 'http.response.body', file => $cancel_file });
+    await Future->wait_all($write);
+    $Cancel::RESULT = [($write->failure)[1,2]] if $write->is_failed;
     return;
 };
 
@@ -440,8 +414,8 @@ subtest 'client RST while the file pump is blocked on drain is quiet and leak-fr
 
     ok( !(grep { /PAGI application error/ } @cancel_warnings),
         'no app-error log on client reset' );
-    like( $Cancel::RESULT, qr/\A(resolved|quiet)\z/,
-        'file send ended quietly (no raised error)' );
+    is($Cancel::RESULT, ['pagi.disconnected', 'client_closed'],
+        'the in-flight file send failed with the client reset');
     is( $headers{':status'}, 200,
         'original 200 response was not replaced with a synthesized 500' );
 
@@ -458,34 +432,23 @@ subtest 'client RST while the file pump is blocked on drain is quiet and leak-fr
 };
 
 # ============================================================
-# Task 5: explicit post-RST no-op send -- distinct from the drain-blocked
-# race pinned above (RST landing mid-transfer, inside a blocked
-# emit_chunk await) and from t/http2/12's post-413-overrun case (RST is
-# never involved there; the wake comes from the server's own overrun
-# branch). Here the app is simply parked on receive() -- no response
-# started yet -- when a plain client RST_STREAM(CANCEL) arrives; the app's
-# SUBSEQUENT send() must resolve the Future successfully as a no-op (the
-# h2_closed/absent-entry carve-out, same discipline as t/http2/12's
-# post-413 case), not raise, and must never reach nghttp2's
-# submit_response for this stream.
+# The app has not started a response when the client resets the stream.
 # ============================================================
-subtest 'send() after a plain client RST_STREAM is a silent no-op (no submit_response reaches nghttp2)' => sub {
-    my ($receive_resolved, $receive_event, $send_future_resolved, $send_error);
+subtest 'send() after RST_STREAM fails before submit_response reaches nghttp2' => sub {
+    my ($receive_resolved, $read_failure, $send_future_resolved, $write_failure, $ready);
     my @rst_warnings;
     local $SIG{__WARN__} = sub { push @rst_warnings, $_[0] };
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
-        $receive_event = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $read_failure = [($read->failure)[1,2]] if $read->is_failed;
         $receive_resolved = 1;
-        eval {
-            await $send->({
-                type    => 'http.response.start',
-                status  => 200,
-                headers => [],
-            });
-            1;
-        } or $send_error = $@;
+        my $write = $send->({ type => 'http.response.start', status => 200, headers => [] });
+        $ready = $write->is_ready ? 1 : 0;
+        await Future->wait_all($write);
+        $write_failure = [($write->failure)[1,2]] if $write->is_failed;
         $send_future_resolved = 1;
     };
 
@@ -524,7 +487,7 @@ subtest 'send() after a plain client RST_STREAM is a silent no-op (no submit_res
         }
     }
     ok($dispatched, 'app dispatched and parked on receive() before the RST')
-        or diag('app never reached the parked-receive state -- cannot exercise post-RST no-op send');
+        or diag('app never reached the parked-receive state -- cannot exercise post-RST send');
 
     # Spy on submit_response the same way t/http2/12's post-413 subtest
     # does: a local typeglob wrapper that calls through and records, scoped
@@ -562,13 +525,11 @@ subtest 'send() after a plain client RST_STREAM is a silent no-op (no submit_res
                      . ' send_future_resolved=' . ($send_future_resolved // 0));
     }
 
-    is($receive_event->{type}, 'http.disconnect', 'receive resolved to http.disconnect');
-    ok($send_future_resolved, "the app's post-RST send() resolved instead of hanging");
-    ok(!$send_error, "the app's post-RST send() resolved successfully (no-op), not a rejected Future")
-        or diag("send_error=$send_error");
-    is($submit_response_calls, 0,
-        'submit_response never reached nghttp2 for this stream -- the post-RST send() was a pure no-op');
-    ok(!(grep { /PAGI application error/ } @rst_warnings), 'no app-error log for the post-RST no-op send');
+    is($read_failure, ['pagi.disconnected', 'client_closed'], 'the pending receive failed on reset');
+    is($ready, 0, 'the late send yielded');
+    is($write_failure, ['pagi.disconnected', 'client_closed'], 'the late send failed with the same reason');
+    is($submit_response_calls, 0, 'submit_response never reached nghttp2 for this stream');
+    ok(!(grep { /PAGI application error/ } @rst_warnings), 'no app-error log for the handled reset');
 
     $stream_io->close_now;
     $loop->remove($server);

@@ -20,8 +20,8 @@ plan skip_all => "Server integration tests not supported on Windows" if $^O eq '
 # it is not awaitable and MUST NOT wait for an in-flight write to drain". The
 # server then follows "State Transition Order" exactly as for a
 # transport-detected abnormal end -- app_abort with the application's detail,
-# on_disconnect (never on_complete), the scope's disconnect event to pending
-# receives, pending sends settled successfully, later sends post-close no-ops.
+# on_disconnect (never on_complete), failed HTTP and SSE reads, a WebSocket
+# disconnect event, and failed pending and later sends.
 #
 # Two consequences are the subject of most of the assertions below. "The
 # server MUST NOT log an incomplete-response or no-response error for an
@@ -105,9 +105,10 @@ subtest 'websocket before accept: abort ends the handshake with no response byte
         my $verdict = await $lookup;              # a pool lookup, resolved by the test
         $c->abort('policy') if $verdict eq 'deny';
         $r{event}     = await $parked;            # settled by abort's own teardown
-        # "treat later sends as post-close no-ops": this resolves, it does not fail.
-        $r{send_ok}   = eval { await $send->({ type => 'websocket.accept' }); 1 } ? 1 : 0;
-        $r{send_err}  = $@;
+        my $late = $send->({ type => 'websocket.accept' });
+        $r{deferred} = !$late->is_ready;
+        await Future->wait_all($late);
+        $r{send_failure} = [($late->failure)[1,2]] if $late->is_failed;
         $r{reason}    = $c->disconnect_reason;
         $r{detail}    = $c->disconnect_detail;
         $r{connected} = $c->is_connected;
@@ -128,8 +129,8 @@ subtest 'websocket before accept: abort ends the handshake with no response byte
     ok($r{done}, 'the app ran to completion');
     is($$wire, '', 'the client observes a failed connection, not a status');
     ok($$eof, 'the transport was closed');
-    is($r{send_ok}, 1, 'the send after abort resolved as a post-close no-op')
-        or diag("send error: $r{send_err}");
+    ok($r{deferred}, 'late accept returned a pending Future');
+    is($r{send_failure}, ['pagi.disconnected', 'app_abort'], 'late accept failed on abort');
     is($r{event}{type}, 'websocket.disconnect',
         'the parked receive observed websocket.disconnect');
     is($r{event}{code}, 1006, 'code 1006 (no Close frame was exchanged)');
@@ -225,8 +226,8 @@ subtest 'sse after start: abort ends the stream with no terminator and delivers 
         await $gate;
         my $parked = $receive->();                # genuinely parked before the abort
         $c->abort('drained');
-        my $ev = await $parked;
-        $r{event}  = $ev;
+        await Future->wait_all($parked);
+        $r{failure} = [($parked->failure)[1,2]] if $parked->is_failed;
         $r{reason} = $c->disconnect_reason;
         $r{detail} = $c->disconnect_detail;
         $r{done}   = 1;
@@ -245,8 +246,7 @@ subtest 'sse after start: abort ends the stream with no terminator and delivers 
     ok($r{done}, 'the app ran to completion');
     unlike($$wire, qr/\r\n0\r\n\r\n/, 'no chunked terminator: the stream has no end-of-stream marker');
     ok($$eof, 'the transport was closed');
-    is($r{event}{type}, 'sse.disconnect', 'the parked receive got sse.disconnect');
-    is($r{event}{reason}, 'app_abort', 'the event reason agrees with the object');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'the parked receive failed with the scope reason');
     is($r{reason}, 'app_abort', 'disconnect_reason is app_abort');
     is($r{detail}, 'drained', 'disconnect_detail is the application string');
     is(scalar @{$r{disc} // []}, 1, 'on_disconnect fired exactly once');
@@ -262,7 +262,7 @@ subtest 'sse after start: abort ends the stream with no terminator and delivers 
 # since that write may be blocked by the peer". The peer here is a client that
 # has stopped reading, so close_when_empty would never return.
 
-subtest 'http mid-body: abort resolves a send parked on backpressure and closes now' => sub {
+subtest 'http mid-body: abort fails a send parked on backpressure and closes now' => sub {
     my (%obs, @log);
     # Large enough that the outstanding write cannot fit in the sending
     # kernel's socket buffer. A 16KB chunk parks the send on the watermark
@@ -280,12 +280,14 @@ subtest 'http mid-body: abort resolves a send parked on backpressure and closes 
         for my $n (1 .. 400) {
             $obs{started}++;
             my $f = $send->({ type => 'http.response.body', body => $payload, more => 1 });
-            my $ok = eval { await $f; 1 };
+            await Future->wait_all($f);
             $obs{last_ready}     = $f->is_ready     ? 1 : 0;
             $obs{last_cancelled} = $f->is_cancelled ? 1 : 0;
-            unless ($ok) { $obs{send_failed} = "$@"; last }
+            if ($f->is_failed) {
+                $obs{failure} = [($f->failure)[1,2]];
+                last;
+            }
             $obs{completed}++;
-            last unless $cs->is_connected;        # the abort ended the scope
         }
         $obs{app_completed} = 1;
         return;                                   # no terminal body: the scope is already over
@@ -315,14 +317,15 @@ subtest 'http mid-body: abort resolves a send parked on backpressure and closes 
         or diag("started=$obs{started} completed=$obs{completed}");
     ok($cs, 'the app captured its connection object');
 
+    my $issued = $obs{started};
     $cs->abort('overloaded');                     # MUST NOT wait for the parked write
     $loop->loop_once(0.05);                       # one turn
 
     ok($obs{app_completed}, 'the application resumed within one loop turn');
     is($obs{last_ready}, 1, 'the parked send is ready');
-    is($obs{last_cancelled}, 0, 'and it resolved rather than being cancelled');
-    ok(!$obs{send_failed}, 'the parked send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{last_cancelled}, 0, 'abort did not cancel the send');
+    is($obs{failure}, ['pagi.disconnected', 'app_abort'], 'the parked HTTP send failed on abort');
+    is($obs{started}, $issued, 'the producer stopped at the interrupted write');
     is($cs->disconnect_reason, 'app_abort', 'disconnect_reason is app_abort');
     is($cs->disconnect_detail, 'overloaded', 'disconnect_detail is the application string');
     is($cs->response_complete, 0, 'response_complete is false after an abnormal end');

@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -246,12 +247,9 @@ subtest 'first-send-wins: stream after decline, and decline after stream, raise'
 # without ever sending sse.start, on a stream the client has ALREADY
 # RST_STREAM'd, races the dispatch wrapper's fallback against
 # _h2_on_close's deferred (loop->later) deletion of the h2_streams entry.
-# SSE scopes carry no pagi.connection, so the wrapper's only liveness
-# signal is `exists $h2_streams{$stream_id}` -- which is still true in
-# that window, even though nghttp2 itself already forgot the stream. The
-# wrapper then calls submit_response on a stream nghttp2 no longer owns,
-# which aborts the process at the C level (uncatchable by the wrapper's
-# own eval).
+# The dispatcher must observe the reset before the stream entry disappears.
+# A fallback submitted to a stream that nghttp2 already released can abort
+# the process.
 #
 # This reproduction runs the whole client/server exchange in a forked
 # child so a real SIGABRT doesn't take the test suite down with it: the
@@ -285,9 +283,9 @@ subtest 'client RST landing before the deferred stream-close cleanup runs does n
             # body_complete is already true at dispatch and this
             # resolves immediately.
             await $receive->();
-            # Second receive(): blocks until the client's RST wakes it
-            # with sse.disconnect.
-            await $receive->();
+            my $read = $receive->();
+            await Future->wait_all($read);
+            print $rf "READ=" . join(',', ($read->failure)[1,2]) . "\n" if $read->is_failed;
             $reached_return = 1;
             return;   # never sent sse.start
         };
@@ -381,6 +379,9 @@ subtest 'client RST landing before the deferred stream-close cleanup runs does n
 
     is($result{PRE_RST_REACHED_RETURN}, 0,
         'sanity: app had not yet returned before the RST landed (right interleaving provoked)');
+
+    is($result{POST_RST_REACHED_RETURN}, 1, 'the application returned on the reset');
+    is($result{READ}, 'pagi.disconnected,client_closed', 'the pending SSE receive failed on reset');
 
     ok(exists $result{DONE}, 'child ran to completion without dying mid-way')
         or diag("captured so far: ", join(', ', map { "$_=$result{$_}" } sort keys %result),

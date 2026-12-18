@@ -4994,7 +4994,7 @@ sub _serve_paced_sends {
         my $owner = shift @$scopes or next;              # the scope has gone
         my $waits = delete $owner->{_paced_waits} or next;   # settled when it ended
         $self->{_paced_sends}++;
-        PAGI::Server::Connection::_resolve_paced_sends($self, $waits);
+        PAGI::Server::Connection::_wake_io_waiters($self, $waits);
     }
     $self->_serve_paced_sends_soon if @$scopes;
     return;

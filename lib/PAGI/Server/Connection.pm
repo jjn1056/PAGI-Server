@@ -1236,7 +1236,7 @@ sub _h2_wake_pending {
     if ($stream->{body_pending} && !$stream->{body_pending}->is_ready) {
         my $f = $stream->{body_pending};
         $stream->{body_pending} = undef;
-        $f->done;
+        _wake_io_waiters($self, [$f], 'receive');
     }
 }
 
@@ -1478,7 +1478,7 @@ sub _wake_receive_pending {
     if ($self->{receive_pending} && !$self->{receive_pending}->is_ready) {
         my $f = $self->{receive_pending};
         $self->{receive_pending} = undef;
-        $f->done;
+        _wake_io_waiters($self, [$f], 'receive');
     }
     return;
 }
@@ -1667,6 +1667,7 @@ sub _h2_dispatch_stream {
         $receive = $self->_h2_create_receive($stream_id, $stream_state);
         $send    = $self->_h2_create_send($stream_id, $stream_state);
     }
+    $send = $self->_scope_sender($scope, $send);
 
     weaken(my $weak_self = $self);
 
@@ -2159,8 +2160,7 @@ sub _h2_create_scope {
 sub _request_end {
     my ($self, $state, $cap, $parked) = @_;
     my $reason = $state && $state->disconnect_reason;
-    return Future->fail("Scope ended: $reason\n", 'pagi.disconnected', $reason)
-        if defined $reason;
+    return _interrupted_io($reason) if defined $reason;
     my $event = { type => "$cap->{scope}.disconnect" };
     return Future->done($event) unless $self;
     return $self->_disconnect_receive_future($cap, $event, $parked);
@@ -2424,7 +2424,7 @@ sub _h2_create_send {
     my $finish_or_rollback_body_send = sub {
         my ($ok, $err, $seq_before) = @_;
         if (!$ok) {
-            return if $err eq $STREAM_GONE;   # client reset: quiet no-op
+            return if $err eq $STREAM_GONE;   # _scope_sender reports the reset
             $seq = $seq_before;                # recoverable, per contract
             $publish->($seq);
             die $err;
@@ -2447,12 +2447,7 @@ sub _h2_create_send {
         my $already_closed = ($seq eq 'complete');
 
         my $ss = $weak_self->{h2_streams}{$stream_id};
-        # A doomed-but-still-present entry (h2_closed set but not yet
-        # deleted -- see the 413-overrun branch in _h2_on_body) is treated
-        # the same as an absent one: both are post-close sends and must
-        # silently no-op, not reach nghttp2 a second time on this stream id.
-        # Like any send after the connection has closed, it settles from the
-        # loop (_send_after_close).
+        # A stream can be closed before its entry has been removed.
         if (!$already_closed && (!$ss || $ss->{h2_closed} || $weak_self->{closed})) {
             await $weak_self->_send_after_close;
             return;
@@ -3122,12 +3117,7 @@ sub _h2_create_websocket_send {
         my $already_closed = ($seq eq 'closed' || $seq eq 'refusal_complete');
 
         my $ss = $weak_self->{h2_streams}{$stream_id};
-        # A doomed-but-still-present entry (h2_closed set but not yet
-        # deleted -- see the 413-overrun branch in _h2_on_body) is treated
-        # the same as an absent one: both are post-close sends and must
-        # silently no-op, not reach nghttp2 a second time on this stream id.
-        # Like any send after the connection has closed, it settles from the
-        # loop (_send_after_close).
+        # A stream can be closed before its entry has been removed.
         if (!$already_closed && (!$ss || $ss->{h2_closed} || $weak_self->{closed})) {
             await $weak_self->_send_after_close;
             return;
@@ -3489,12 +3479,7 @@ sub _h2_create_sse_send {
         my $already_closed = ($seq eq 'closed' || $seq eq 'refusal_complete');
 
         my $ss = $weak_self->{h2_streams}{$stream_id};
-        # A doomed-but-still-present entry (h2_closed set but not yet
-        # deleted -- see the 413-overrun branch in _h2_on_body) is treated
-        # the same as an absent one: both are post-close sends and must
-        # silently no-op, not reach nghttp2 a second time on this stream id.
-        # Like any send after the connection has closed, it settles from the
-        # loop (_send_after_close).
+        # A stream can be closed before its entry has been removed.
         if (!$already_closed && (!$ss || $ss->{h2_closed} || $weak_self->{closed})) {
             await $weak_self->_send_after_close;
             return;
@@ -4579,7 +4564,7 @@ sub _join_send_queue {
 }
 
 # Whether an HTTP/2 send that waited for its turn still has a stream to send
-# on: once the connection or the stream is gone, the send is a quiet no-op.
+# on. The public sender reports an abnormal end after the turn is released.
 sub _h2_stream_open {
     my ($self, $stream_id, $ss) = @_;
     return !$self->{closed} && $self->{h2_streams}{$stream_id} && !$ss->{h2_closed};
@@ -4802,13 +4787,36 @@ sub _wait_for_drain {
     return $f;
 }
 
-# A send issued once the connection has closed does no work and resolves
-# successfully, from the event loop, never within the call to $send (PAGI::Spec
-# "Send Completion Contract"). The scope's terminal notifications were queued
-# on the loop when the end was detected, so they are delivered first: a body
-# whose only waits are sends still returns to the loop, where a race against
-# disconnect_future can end it. A send pending when the connection closed is
-# not this: it settles at once (_cancel_drain_waiters).
+# All six protocol handlers share this application boundary. A send owns
+# its resources until the underlying operation finishes. Its private waits
+# may wake successfully on teardown, but that is not a successful write.
+sub _scope_sender {
+    my ($self, $scope, $send) = @_;
+    my $state = $scope->{'pagi.connection'};
+    my $loop = $self->{server}->loop;
+    return sub {
+        if (my $reason = $state->disconnect_reason) {
+            # A retained sender still yields after the transport is gone.
+            return scalar $loop->later->then(sub { _interrupted_io($reason) });
+        }
+        my $sent = $send->(@_);
+        if ($sent->is_ready) {
+            return $sent unless $sent->is_done && $state->disconnect_reason;
+            return _interrupted_io($state->disconnect_reason);
+        }
+        return scalar $sent->then(sub {
+            my $reason = $state->disconnect_reason;
+            return $reason ? _interrupted_io($reason) : Future->done(@_);
+        });
+    };
+}
+
+sub _interrupted_io {
+    my ($reason) = @_;
+    return Future->fail("Scope ended: $reason\n", 'pagi.disconnected', $reason);
+}
+
+# A clean WebSocket closing handshake can also suppress output.
 sub _send_after_close {
     my ($self) = @_;
     my $loop = $self->{server} ? $self->{server}->loop : undef;
@@ -4820,10 +4828,7 @@ sub _cancel_drain_waiters {
     $reason //= 'connection closed';
 
     my @waiters = splice @{$self->{_drain_waiters}};
-    for my $f (@waiters) {
-        # Resolve (not fail) - app should check connection state after await
-        $f->done unless $f->is_ready;
-    }
+    _wake_io_waiters($self, \@waiters);
     # Drop (don't fire) the app's on_drain fires: the connection is going
     # away, not draining -- matches h2's teardown handling of
     # transport_drain_fires. The blocking waiters above still resume (so no
@@ -4834,13 +4839,11 @@ sub _cancel_drain_waiters {
     $self->_settle_paced_sends($self);
 }
 
-# A paced send still waiting when its connection or stream ends resolves with
-# the sends waiting on backpressure, as part of the disconnect (PAGI::Spec
-# "Send Completion Contract"): never failed, never cancelled.
+# Release the pacing waits alongside the backpressure waits.
 sub _settle_paced_sends {
     my ($self, $owner) = @_;
     my $waits = delete $owner->{_paced_waits} or return;
-    _resolve_paced_sends($self, $waits);
+    _wake_io_waiters($self, $waits);
     return;
 }
 
@@ -4849,13 +4852,15 @@ sub _settle_paced_sends {
 # its Future. One that dies is reported through $reporter's _log (the server
 # serving its queue, or the connection that is ending) and must not strand the
 # sends still to resolve, nor stop what the caller does next.
-sub _resolve_paced_sends {
-    my ($reporter, $waits) = @_;
+sub _wake_io_waiters {
+    my ($reporter, $waits, $operation) = @_;
+    $operation //= 'send';
     for my $wait (@$waits) {
+        next if $wait->is_ready;
         next if eval { $wait->done; 1 };
         my $error = $@;
         chomp $error;
-        $reporter->_log(error => "PAGI application error in a callback on a send's Future: $error");
+        $reporter->_log(error => "PAGI application error in a callback on a ${operation}'s Future: $error");
     }
     return;
 }
@@ -4891,22 +4896,16 @@ sub _h2_resolve_stream_drain_waiters {
     my ($self, $ss) = @_;
     $self->_settle_paced_sends($ss) if $ss;
     return unless $ss && $ss->{stream_drain_waiters};
-    $_->done for grep { !$_->is_ready } splice @{$ss->{stream_drain_waiters}};
+    _wake_io_waiters($self, [splice @{$ss->{stream_drain_waiters}}]);
 }
 
-# Release a send() parked in the http.response.trailers arm awaiting
-# $deliver_trailer_eof (the data callback's own terminal invocation) for a
-# stream that is being torn down before that ever happens. Resolve, never
-# fail -- same h2_closed carve-out contract as every other post-close send
-# (design §6.2 / §21 item 1): a trailers send racing a disconnect is a
-# successful no-op, not an error the app must handle. Resolved inline: the
-# parked send() rechecks the connection and this stream's h2_closed the moment
-# it wakes, which every caller has already set.
+# Release the private trailer wait. The public send reports the scope's
+# outcome after the producer has stopped accessing the stream.
 sub _h2_resolve_stream_trailer_wait {
     my ($self, $ss) = @_;
     return unless $ss;
     my $f = delete $ss->{trailer_wait};
-    $f->done if $f && !$f->is_ready;
+    _wake_io_waiters($self, [$f]) if $f;
 }
 
 # ============================================================================
@@ -5584,7 +5583,7 @@ async sub _handle_request {
 
     my $scope = $self->_create_scope($request);
     my $receive = $self->_create_receive($request);
-    my $send = $self->_create_send($request);
+    my $send = $self->_scope_sender($scope, $self->_create_send($request));
 
     eval {
         await $self->{app}->($scope, $receive, $send);
@@ -6246,7 +6245,7 @@ async sub _send_http_event {
                 1;
             } or do {
                 my $error = $@;
-                return if $error eq $FILE_CLIENT_GONE;   # the client left: quiet no-op
+                return if $error eq $FILE_CLIENT_GONE;   # _scope_sender reports the loss
                 $state->{seq} = $seq_before_advance;
                 $state->{publish}->($state->{seq});
                 die $error;
@@ -7159,7 +7158,7 @@ async sub _handle_sse_request {
 
     my $scope = $self->_create_sse_scope($request);
     my $receive = $self->_create_sse_receive($request);
-    my $send = $self->_create_sse_send($request);
+    my $send = $self->_scope_sender($scope, $self->_create_sse_send($request));
 
     my $app_failed = 0;
     my $app_error;
@@ -7749,7 +7748,7 @@ async sub _handle_websocket_request {
 
     my $scope = $self->_create_websocket_scope($request);
     my $receive = $self->_create_websocket_receive($request);
-    my $send = $self->_create_websocket_send($request);
+    my $send = $self->_scope_sender($scope, $self->_create_websocket_send($request));
 
     eval {
         await $self->{app}->($scope, $receive, $send);
@@ -8642,7 +8641,7 @@ sub _process_websocket_frames {
     if ($self->{receive_pending} && !$self->{receive_pending}->is_ready && @{$self->{receive_queue}}) {
         my $f = $self->{receive_pending};
         $self->{receive_pending} = undef;
-        $f->done;
+        _wake_io_waiters($self, [$f], 'receive');
     }
 
     # Server-owned WebSocket transport close (RFC 6455 7.1.1): a completed

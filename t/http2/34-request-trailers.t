@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -284,12 +285,19 @@ sub raw_headers_frame {
 }
 
 my $invocations_b = 0;
-my @received_b;
+my (@received_b, $failure_b, $reason_b);
 my $pseudo_trailer_app = async sub {
     my ($scope, $receive, $send) = @_;
     $invocations_b++;
     while (1) {
-        my $e = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        if ($read->is_failed) {
+            $failure_b = [($read->failure)[1,2]];
+            $reason_b = $scope->{'pagi.connection'}->disconnect_reason;
+            return;
+        }
+        my $e = $read->get;
         push @received_b, $e;
         last if $e->{type} ne 'http.request' || !$e->{more};
     }
@@ -350,8 +358,8 @@ is( $invocations_b, 1,
     'the original request was already dispatched once, before the malformed trailer arrived' );
 ok( !(grep { $_->{type} eq 'http.request' && !$_->{more} } @received_b),
     'the app never observes a clean body-complete for this stream' );
-ok( (grep { $_->{type} eq 'http.disconnect' } @received_b),
-    'the app observes http.disconnect instead' );
+ok(defined $reason_b, 'the scope recorded the malformed stream ending');
+is($failure_b, ['pagi.disconnected', $reason_b], 'the affected read failed with the recorded reason');
 is( $status_b, undef, 'no response is delivered to the client for the malformed stream' );
 ok( !(grep { /PAGI application error/ } @warnings_b),
     'no app-error log -- the malformed trailer is a protocol-level teardown, not an app fault' );

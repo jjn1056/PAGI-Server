@@ -319,7 +319,9 @@ subtest 'a client gone with a large unwritten buffer: every pending send settles
     ok((grep { !$_->is_ready } @sent) > 0, 'sends were pending');
     close $sock;
     ok(pump_until(sub { !grep { !$_->is_ready } @sent }, 20), 'every pending send settled');
-    ok(!grep({ $_->is_failed } @sent), 'none failed (they resolve at disconnect)');
+    my @failed = grep { $_->is_failed } @sent;
+    ok(@failed, 'the interrupted sends failed');
+    is([grep { ($_->failure)[1] ne 'pagi.disconnected' } @failed], [], 'only scope interruptions');
     is($conn->_get_write_buffer_size, 0, 'and the count of queued bytes is 0');
     stop_server($server);
 };

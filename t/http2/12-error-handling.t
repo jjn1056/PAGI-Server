@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -216,76 +217,38 @@ subtest 'h2_streams and h2_session cleaned up on connection close' => sub {
 # body_pending Futures resolved on connection close
 # ============================================================
 subtest 'pending body Futures resolved on connection close' => sub {
-    my $body_future;
-    my $app_started = 0;
-
+    my ($read, $failure);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
-        $app_started = 1;
-        # This call to receive will create a body_pending Future
-        # and block waiting for body data that never arrives.
-        my $event = await $receive->();
-        # We should get http.disconnect when connection closes
-        await $send->({
-            type    => 'http.response.start',
-            status  => 200,
-            headers => [],
-        });
-        await $send->({
-            type => 'http.response.body',
-            body => 'ok',
-            more => 0,
-        });
+        $read = $receive->();
+        await Future->wait_all($read);
+        $failure = [($read->failure)[1,2]] if $read->is_failed;
     };
 
     my ($conn, $stream_io, $client_sock, $server) = create_h2c_connection(app => $app);
 
-    my $stream_closed = 0;
-    my $client = create_client(
-        on_stream_close => sub { $stream_closed = 1; return 0 },
-    );
+    my $client = create_client();
     h2c_handshake($client, $client_sock);
 
-    # Send a POST with body (has_body=true) but don't send the body data
-    $client->submit_request(
+    # Keep the request half open until the read is parked.
+    my $sid = $client->submit_request(
         method    => 'POST',
         path      => '/pending-body',
         scheme    => 'http',
         authority => 'localhost',
         headers   => [['content-type', 'text/plain']],
-        # Don't include body — the stream will wait for body data
+        body      => sub { undef },
     );
     $client_sock->syswrite($client->mem_send);
+    exchange_frames($client, $client_sock, 10, sub { $read });
+    my $body_future = $conn->{h2_streams}{$sid}{body_pending};
+    ok($read && !$read->is_ready, 'app parked on its first receive');
+    ok($body_future && !$body_future->is_ready, 'internal wakeup is pending');
 
-    # Let the request reach the app
-    exchange_frames($client, $client_sock, 10,
-                    sub { $stream_closed });
-
-    ok($app_started, 'App started processing request');
-
-    # Find the stream with a body_pending Future
-    my $has_pending = 0;
-    if ($conn->{h2_streams}) {
-        for my $stream (values %{$conn->{h2_streams}}) {
-            if ($stream->{body_pending} && !$stream->{body_pending}->is_ready) {
-                $has_pending = 1;
-                $body_future = $stream->{body_pending};
-            }
-        }
-    }
-
-    # Close connection
     close($client_sock);
-    $conn->_close;
-    $loop->loop_once(0.1);
-
-    # Verify body_pending was resolved (not left dangling)
-    if ($body_future) {
-        ok($body_future->is_ready, 'body_pending Future was resolved on close');
-    } else {
-        # The body_pending may have already been resolved by the disconnect
-        pass('body_pending was already resolved (disconnect handled)');
-    }
+    $loop->loop_once(0.05) for 1 .. 5;
+    ok($body_future && $body_future->is_ready, 'internal wakeup settled on close');
+    is($failure, ['pagi.disconnected', 'client_closed'], 'connection loss failed the pending receive');
 
     # Verify streams cleaned up
     ok(!defined $conn->{h2_streams} || keys(%{$conn->{h2_streams}}) == 0,
@@ -539,20 +502,19 @@ subtest 'content-length exceeding max_body_size rejected early with 413' => sub 
 };
 
 # ============================================================
-# max_body_size 413 overrun wakes a PENDING receive(): the overrun branch in
-# _h2_on_body must set body_complete, queue a disconnect event, and wake
-# body_pending before reclaiming the stream state, so an app parked on
-# receive() resolves instead of hanging forever, and $cs leaves 'connected'.
+# Mark the scope before waking body_pending and reclaiming the stream.
 # ============================================================
-subtest 'max_body_size 413 overrun wakes pending receive() with http.disconnect and marks body_too_large' => sub {
-    my ($receive_resolved, $receive_event, $disconnect_reason, $cs);
+subtest 'max_body_size 413 overrun fails the pending receive with body_too_large' => sub {
+    my ($receive_resolved, $read_failure, $disconnect_reason, $cs);
     my @app_warnings;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         $cs = $scope->{'pagi.connection'};
         $cs->on_disconnect(sub { $disconnect_reason = $_[0] });
-        $receive_event = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $read_failure = [($read->failure)[1,2]] if $read->is_failed;
         $receive_resolved = 1;
     };
 
@@ -635,7 +597,7 @@ subtest 'max_body_size 413 overrun wakes pending receive() with http.disconnect 
 
     is($response_headers{':status'}, '413', 'client still sees the 413');
     ok($receive_resolved, 'pending receive() resolved instead of hanging forever');
-    is($receive_event->{type}, 'http.disconnect', 'receive resolved to http.disconnect');
+    is($read_failure, ['pagi.disconnected', 'body_too_large'], 'receive failed with the body limit');
     is($disconnect_reason, 'body_too_large', 'on_disconnect fired with body_too_large');
     ok($cs && !$cs->is_connected, 'connection_state left the connected state');
     ok(!exists $conn->{h2_streams}{$stream_id},
@@ -649,38 +611,27 @@ subtest 'max_body_size 413 overrun wakes pending receive() with http.disconnect 
 };
 
 # ============================================================
-# max_body_size 413 overrun: a send() the app makes AFTER its parked
-# receive() resolves with the disconnect must be a silent no-op (design
-# §6.2 / §21 item 1 -- post-close sends are validated silent no-ops, same
-# as h1's already-closed carve-out). Regression: the overrun branch used
-# to wake the parked receive() (letting the app resume synchronously and
-# call send()) BEFORE deleting h2_streams{$stream_id}, so the send
-# closure's stream-gone check saw a live entry and let a second
-# submit_response (200) reach nghttp2 on top of the 413 already
-# submitted for the same stream id.
+# A resumed reader can call send before the stream entry disappears.
+# Neither send may put a second response on top of the 413.
 # ============================================================
-subtest 'send() after 413 overrun is a silent no-op (no second submit_response)' => sub {
-    my ($receive_resolved, $receive_event, $send_future_resolved);
+subtest 'send() after 413 overrun fails without a second submit_response' => sub {
+    my ($receive_resolved, $read_failure, $send_future_resolved, @results, @immediate);
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
-        $receive_event = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $read_failure = [($read->failure)[1,2]] if $read->is_failed;
         $receive_resolved = 1;
-        # HTTP/2 combines status+headers+body into ONE submit_response call
-        # (unlike h1's separate start/body split) -- http.response.start
-        # alone only stages $status/@response_headers, so the reproduction
-        # needs the terminal http.response.body (more=>0) to actually reach
-        # nghttp2's submit_response.
-        await $send->({
-            type    => 'http.response.start',
-            status  => 200,
-            headers => [],
-        });
-        await $send->({
-            type => 'http.response.body',
-            body => 'should never reach the client',
-            more => 0,
-        });
+        for my $event (
+            { type => 'http.response.start', status => 200, headers => [] },
+            { type => 'http.response.body', body => 'should never reach the client', more => 0 },
+        ) {
+            my $write = $send->($event);
+            push @immediate, $write->is_ready ? 1 : 0;
+            await Future->wait_all($write);
+            push @results, $write->is_failed ? [($write->failure)[1,2]] : undef;
+        }
         $send_future_resolved = 1;
     };
 
@@ -770,8 +721,10 @@ subtest 'send() after 413 overrun is a silent no-op (no second submit_response)'
                      . ' send_future_resolved=' . ($send_future_resolved // 0));
     }
 
-    is($receive_event->{type}, 'http.disconnect', 'receive resolved to http.disconnect');
-    ok($send_future_resolved, "the app's post-disconnect send() resolved as a no-op instead of hanging");
+    is($read_failure, ['pagi.disconnected', 'body_too_large'], 'receive failed with the body limit');
+    is(\@immediate, [0, 0], 'each late send yielded');
+    is(\@results, [(['pagi.disconnected', 'body_too_large']) x 2],
+        'both late sends failed with the body limit');
     is($submit_response_calls, 1,
         'only ONE submit_response reached nghttp2 for this stream -- the 413, not a second (200) on top of it')
         or diag('submitted statuses: ' . join(', ', @submitted_statuses));

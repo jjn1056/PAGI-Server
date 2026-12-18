@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -124,11 +125,11 @@ sub exchange_frames {
 }
 
 # ============================================================
-# Client disconnect during SSE -> sse.disconnect
+# Client disconnect during SSE
 # ============================================================
-subtest 'client disconnect during SSE delivers sse.disconnect' => sub {
+subtest 'client disconnect during SSE fails the pending receive' => sub {
     my $sse_started = 0;
-    my $disconnect_event;
+    my $failure;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -139,8 +140,9 @@ subtest 'client disconnect during SSE delivers sse.disconnect' => sub {
         $sse_started = 1;
 
         # Wait for disconnect
-        my $event = await $receive->();
-        $disconnect_event = $event;
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $failure = [($read->failure)[1,2]] if $read->is_failed;
     };
 
     my ($conn, $stream_io, $client_sock, $server) = create_h2c_connection(app => $app);
@@ -171,8 +173,7 @@ subtest 'client disconnect during SSE delivers sse.disconnect' => sub {
         $loop->loop_once(0.1);
     }
 
-    is($disconnect_event->{type}, 'sse.disconnect', 'Got sse.disconnect event');
-    is($disconnect_event->{reason}, 'client_closed', 'Reason is client_closed');
+    is($failure, ['pagi.disconnected', 'client_closed'], 'the parked receive reports client_closed');
 
     $stream_io->close_now;
     $loop->remove($server);
@@ -262,8 +263,7 @@ subtest 'keepalive timers cleaned up on disconnect' => sub {
         await $send->({ type => 'sse.send', data => 'with-keepalive' });
         $sse_started = 1;
 
-        # Wait for disconnect
-        await $receive->();
+        await $scope->{'pagi.connection'}->end_future;
     };
 
     my ($conn, $stream_io, $client_sock, $server) = create_h2c_connection(app => $app);
@@ -432,19 +432,10 @@ subtest 'max_body_size 413 during active SSE stops the stream keepalive timer' =
 # max_body_size 413 with an SSE app parked on receive() BEFORE any send:
 # no spurious synthesized-500 warning
 # ============================================================
-# SSE (like WebSocket) never attaches a connection_state, so the dispatch
-# wrapper's client-already-gone carve-out for these scopes keys off a
-# liveness fact (entry-exists-AND-not-h2_closed), not $cs->disconnect_reason.
-# Regression: the 413 overrun branch in _h2_on_body used to wake a parked
-# receive() (and, transitively, let the app's async sub resume synchronously
-# and return) before marking the stream h2_closed -- so by the time the
-# dispatch wrapper's liveness check ran (nested inside that very wake), it
-# still saw a "live" entry and, since this app never called send() (so
-# response_started is false), warned "returned without starting a response"
-# and tried to synthesize a 500 over a stream the client already lost via
-# 413.
+# A parked receive can resume the app synchronously. The dispatcher must
+# already know the server has sent a 413 when the app returns.
 subtest 'max_body_size 413 with SSE app parked on receive() before any send: no spurious 500 warn' => sub {
-    my ($receive_resolved, $receive_event);
+    my ($receive_resolved, $failure);
     my @app_warnings;
 
     my $app = async sub {
@@ -452,7 +443,9 @@ subtest 'max_body_size 413 with SSE app parked on receive() before any send: no 
         # Calls receive() first, with no prior send() -- response_started
         # stays false, which is what exercises the dispatch wrapper's
         # synthesize-a-500 branch if client_gone is computed wrong.
-        $receive_event = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $failure = [($read->failure)[1,2]] if $read->is_failed;
         $receive_resolved = 1;
         # Returns without ever calling send().
     };
@@ -517,7 +510,7 @@ subtest 'max_body_size 413 with SSE app parked on receive() before any send: no 
     ok($settled, 'pending receive() resolved within the bounded wait')
         or diag('receive_resolved=' . ($receive_resolved // 0));
 
-    is($receive_event->{type}, 'sse.disconnect', 'receive resolved to sse.disconnect');
+    is($failure, ['pagi.disconnected', 'body_too_large'], 'the parked SSE receive reports the limit');
     ok(!(grep { /returned without starting a response/ } @app_warnings),
         'dispatch wrapper did not synthesize a spurious 500 warning for this client-gone (413) SSE stream')
         or diag(join('', @app_warnings));
@@ -527,7 +520,7 @@ subtest 'max_body_size 413 with SSE app parked on receive() before any send: no 
 };
 
 # ============================================================
-# Server-initiated SSE idle timeout -> sse.disconnect reason=idle_timeout
+# Server-initiated SSE idle timeout
 # ============================================================
 # Distinguishes a server-initiated teardown from a client one: the client
 # never sends or closes anything here, so the ONLY thing that can end the
@@ -535,9 +528,9 @@ subtest 'max_body_size 413 with SSE app parked on receive() before any send: no 
 # clean END_STREAM (design section 11.3's "end THIS stream only"), which
 # _h2_on_close's error-code-0 arms must attribute to 'idle_timeout' via
 # end_reason, not the generic 'client_closed' fallback.
-subtest 'server-initiated SSE idle timeout delivers sse.disconnect reason=idle_timeout' => sub {
+subtest 'server-initiated SSE idle timeout fails the receive with idle_timeout' => sub {
     my $sse_started = 0;
-    my $disconnect_event;
+    my $failure;
     my $object_reason;
     my @log_events;
 
@@ -550,19 +543,14 @@ subtest 'server-initiated SSE idle timeout delivers sse.disconnect reason=idle_t
 
         # Never send again -- the per-stream idle timer, not the client,
         # ends this stream.
-        my $event = await $receive->();
-        $disconnect_event = $event;
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $failure = [($read->failure)[1,2]] if $read->is_failed;
         $object_reason = $scope->{'pagi.connection'}->disconnect_reason;
     };
 
-    # The idle timer records its own token (end_reason=idle_timeout)
-    # BEFORE it ends the stream with a clean END_STREAM, so _h2_on_close's
-    # zero-error-code arm attributes both the queued sse.disconnect event and
-    # the connection_state object to 'idle_timeout' -- and, because the
-    # object then disagrees with $client_gone's 'server_error' exclusion,
-    # the dispatch wrapper's D12 incomplete-response arm never runs for this
-    # stream: no RST_STREAM into a stream _h2_on_close already closed, and no
-    # error log blaming the application for a teardown the server initiated.
+    # END_STREAM carries no error code here. The recorded scope reason
+    # must survive it, with no incomplete-response log from the dispatcher.
     my ($conn, $stream_io, $client_sock, $server) = create_h2c_connection(
         app              => $app,
         sse_idle_timeout => 0.3,
@@ -591,17 +579,12 @@ subtest 'server-initiated SSE idle timeout delivers sse.disconnect reason=idle_t
     # rounds are expected. 30 rounds (~3s) is a 10x margin.
     for (1..30) {
         exchange_frames($client, $client_sock, 1);
-        last if $disconnect_event;
+        last if $failure;
     }
 
-    ok($disconnect_event, 'sse.disconnect delivered within the bounded window');
-    is($disconnect_event->{type}, 'sse.disconnect', 'Got sse.disconnect event')
-        if $disconnect_event;
-    is($disconnect_event->{reason}, 'idle_timeout',
-        "Reason is 'idle_timeout', not misattributed to 'client_closed'")
-        if $disconnect_event;
-    is($object_reason, 'idle_timeout',
-        'pagi.connection agrees with the event: idle_timeout, not server_error');
+    is($object_reason, 'idle_timeout', 'the idle timer recorded its own reason');
+    is($failure, ['pagi.disconnected', $object_reason],
+        'the pending SSE receive failed with the recorded reason within the bounded window');
 
     my @errors = grep { ($_->{level} // '') eq 'error' } @log_events;
     is(scalar(@errors), 0,

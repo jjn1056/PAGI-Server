@@ -17,9 +17,9 @@ plan skip_all => "Server integration tests not supported on Windows" if $^O eq '
 package Inc;
 our ($REASON, $COMPLETED, $CL_REASON, $CL_COMPLETED, $OK_COMPLETED);
 our ($THROW_REASON, $THROW_COMPLETED);
-our ($CANCEL_REASON, $CANCEL_COMPLETED, $CANCEL_WAITING, $CANCEL_RETURNED);
+our ($CANCEL_REASON, $CANCEL_COMPLETED, $CANCEL_WAITING, $CANCEL_RETURNED, $CANCEL_FAILURE);
 our ($TR_REASON, $TR_COMPLETED, $TR_SENT);
-our ($GATE_REASON, $GATE_COMPLETED, $GATE_WAITING, $GATE_RETURNED);
+our ($GATE_REASON, $GATE_COMPLETED, $GATE_WAITING, $GATE_RETURNED, $GATE_FAILURE);
 package main;
 
 # An http app that, for /none, RETURNS without ever sending a response. The
@@ -38,14 +38,18 @@ my $app = async sub {
 
     my $path = $scope->{path} // '/';
 
-    # /cancel-before-start registers its callbacks and raises its flag BEFORE
-    # the body loop below, because the whole point is that the client closes
-    # while the app is still parked in that loop.
+    # Handle the failed read and return without starting a response.
+    # Here the client leaves before sending any of the promised body.
     if ($path eq '/cancel-before-start') {
         my $conn = $scope->{'pagi.connection'};
         $conn->on_disconnect(sub { $Inc::CANCEL_REASON = $_[0] });
         $conn->on_complete(sub { $Inc::CANCEL_COMPLETED = 1 });
         $Inc::CANCEL_WAITING = 1;
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $Inc::CANCEL_FAILURE = [($read->failure)[1,2]] if $read->is_failed;
+        $Inc::CANCEL_RETURNED = 1;
+        return;
     }
 
     while (1) {
@@ -54,29 +58,16 @@ my $app = async sub {
         last unless $e->{more};
     }
 
-    if ($path eq '/cancel-before-start') {
-        $Inc::CANCEL_RETURNED = 1;
-        return;   # no response ever started -- the client is already gone
-    }
-
-    # /gate-disconnect: unlike /cancel-before-start (which stalls mid-body-receipt,
-    # before the request itself is even fully read), this request is ordinary and
-    # complete -- the top receive() loop above has already consumed it. The app
-    # then makes a SECOND receive() call that explicitly parks on http.disconnect,
-    # and only returns (bare -- no send() at all) once that event arrives. Learning
-    # of the disconnect this way is itself the server's own machinery:
-    # _handle_disconnect_and_close sets {closed} = 1 *before* completing this
-    # pending receive() (see Connection.pm), so by the time the app resumes and
-    # returns, the closed-check has already been satisfied. No race is possible.
+    # Here the request is already complete. A second receive parks until
+    # the client leaves, and the app again handles the failure and returns.
     if ($path eq '/gate-disconnect') {
         my $conn = $scope->{'pagi.connection'};
         $conn->on_disconnect(sub { $Inc::GATE_REASON = $_[0] });
         $conn->on_complete(sub { $Inc::GATE_COMPLETED = 1 });
         $Inc::GATE_WAITING = 1;
-        while (1) {
-            my $e = await $receive->();
-            last if $e->{type} eq 'http.disconnect';
-        }
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $Inc::GATE_FAILURE = [($read->failure)[1,2]] if $read->is_failed;
         $Inc::GATE_RETURNED = 1;
         return;   # RETURNS BARE: no response events were ever sent
     }
@@ -353,7 +344,7 @@ subtest '/cancel-before-start: client gone before start synthesizes nothing' => 
         Timeout  => 5,
     ) or die "connect failed: $!";
 
-    # Announce a body and never send it: the app parks in its receive loop
+    # Announce a body and never send it: the app parks in its first receive
     # with no response started.
     print $sock "POST /cancel-before-start HTTP/1.1\r\n";
     print $sock "Host: 127.0.0.1:$port\r\n";
@@ -373,6 +364,7 @@ subtest '/cancel-before-start: client gone before start synthesizes nothing' => 
     my $response = $read_until_eof->($loop, $sock);
 
     ok($Inc::CANCEL_RETURNED, 'app returned after the client went away');
+    is($Inc::CANCEL_FAILURE, ['pagi.disconnected', 'client_closed'], 'upload read failed on peer loss');
     is($response, '', 'no 500 (no bytes at all) was sent to the departed client');
     ok(!(scalar grep { /without starting a response/i } @warnings),
         'no incomplete-response warning for a client that already disconnected')
@@ -416,7 +408,7 @@ subtest '/gate-disconnect: client gone after a complete request, app returns bar
 
     # An ordinary, COMPLETE GET -- nothing is left outstanding on the read
     # side, so the app's top receive() loop finishes on its own; the app then
-    # parks in a second receive() call explicitly awaiting http.disconnect.
+    # parks in a second receive() call awaiting the peer's departure.
     print $sock "GET /gate-disconnect HTTP/1.1\r\n";
     print $sock "Host: 127.0.0.1:$port\r\n";
     print $sock "\r\n";
@@ -426,7 +418,7 @@ subtest '/gate-disconnect: client gone after a complete request, app returns bar
         last if $Inc::GATE_WAITING;
         $loop->loop_once(0.05);
     }
-    ok($Inc::GATE_WAITING, 'app is parked awaiting http.disconnect with no response ever started');
+    ok($Inc::GATE_WAITING, 'app is parked after request EOF with no response ever started');
 
     # Sanity check, taken before the socket is closed: nothing has been
     # written to the client yet (the app hasn't called send() at all).
@@ -453,6 +445,7 @@ subtest '/gate-disconnect: client gone after a complete request, app returns bar
     }
 
     ok($Inc::GATE_RETURNED, 'app observed the disconnect via receive() and returned bare');
+    is($Inc::GATE_FAILURE, ['pagi.disconnected', 'client_closed'], 'post-EOF receive failed on peer loss');
     is($Inc::GATE_REASON, 'client_closed',
         'connection state reports the CLIENT\'s own disconnect reason, not server_error');
     ok(!$Inc::GATE_COMPLETED, 'on_complete never fired');

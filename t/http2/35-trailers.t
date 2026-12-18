@@ -583,17 +583,10 @@ subtest 'native submit_trailer failure rolls back $seq and RSTs INTERNAL_ERROR' 
 };
 
 # ============================================================
-# Disconnect before trailers: send() resolves as a silent no-op
+# A trailers send issued after stream removal must still yield and fail.
 # ============================================================
-# The h2_closed carve-out at the top of the send closure governs every
-# arm, including the new trailers one: a trailers send arriving after the
-# client has already reset the stream must resolve successfully instead
-# of reaching nghttp2 a second time on a stream id it no longer owns
-# (extends t/http2/12-error-handling.t's post-413 "send after close is a
-# silent no-op" idiom to the trailers arm).
 
-my $disconnect_pause;
-my ($disconnect_err, $disconnect_resolved);
+my ($disconnect_pause, $disconnect_failure, $disconnect_resolved, $immediate);
 my $disconnect_app = async sub {
     my ($scope, $receive, $send) = @_;
     while (1) {
@@ -604,18 +597,16 @@ my $disconnect_app = async sub {
                      headers => [['content-type', 'text/plain']] });
     await $send->({ type => 'http.response.body', body => 'x', more => 0 });
     await $disconnect_pause;   # released by the test once the reset has settled
-    $disconnect_err = do {
-        local $@;
-        eval { await $send->({ type => 'http.response.trailers', headers => [['x-t', '1']] }) };
-        $@;
-    };
+    my $write = $send->({ type => 'http.response.trailers', headers => [['x-t', '1']] });
+    $immediate = $write->is_ready ? 1 : 0;
+    await Future->wait_all($write);
+    $disconnect_failure = [($write->failure)[1,2]] if $write->is_failed;
     $disconnect_resolved = 1;
     return;
 };
 
-subtest 'disconnect before trailers: trailers send resolves as a silent no-op' => sub {
+subtest 'a trailers send after stream removal fails on a later turn' => sub {
     $disconnect_pause = Future->new;
-    $disconnect_err = undef;
     $disconnect_resolved = 0;
 
     my @warnings;
@@ -656,11 +647,10 @@ subtest 'disconnect before trailers: trailers send resolves as a silent no-op' =
     $disconnect_pause->done unless $disconnect_pause->is_ready;
     for (1..20) { $loop->loop_once(0.02); }
 
-    ok($disconnect_resolved, "the app's post-disconnect trailers send resolved instead of hanging");
-    ok(!$disconnect_err, 'no error was raised by the post-disconnect trailers send')
-        or diag("error: $disconnect_err");
-    ok(!(grep { /PAGI application error/ } @warnings),
-        'no app-error log for the post-disconnect no-op');
+    ok($disconnect_resolved, 'the late trailers send settled');
+    is($immediate, 0, 'the send yielded');
+    is($disconnect_failure, ['pagi.disconnected', 'client_closed'], 'the send reported the reset');
+    ok(!(grep { /PAGI application error/ } @warnings), 'no app-error log for the handled reset');
 
     $stream_io->close_now;
     $loop->remove($server);
@@ -702,7 +692,7 @@ subtest 'disconnect before trailers: trailers send resolves as a silent no-op' =
 # `await $f` and then genuinely never resumes; post-fix, it resumes
 # within the very next loop tick after the teardown.
 
-my ($park_cs, $park_complete, $park_disconnect, $park_err, $park_returned);
+my ($park_cs, $park_complete, $park_disconnect, $park_send, $park_returned);
 my $park_app = async sub {
     my ($scope, $receive, $send) = @_;
     my $cs = $scope->{'pagi.connection'};
@@ -718,17 +708,14 @@ my $park_app = async sub {
     open my $fh, '<:raw', $flow_file or die "Cannot open: $!";
     await $send->({ type => 'http.response.body', fh => $fh });
     close $fh;
-    $park_err = do {
-        local $@;
-        eval { await $send->({ type => 'http.response.trailers', headers => [['x-checksum', 'abc']] }) };
-        $@;
-    };
+    $park_send = $send->({ type => 'http.response.trailers', headers => [['x-checksum', 'abc']] });
+    await Future->wait_all($park_send);
     $park_returned = 1;
     return;
 };
 
 sub reset_park_vars {
-    ($park_cs, $park_complete, $park_disconnect, $park_err, $park_returned) = (undef, 0, undef, undef, 0);
+    ($park_cs, $park_complete, $park_disconnect, $park_send, $park_returned) = (undef, 0, undef, undef, 0);
 }
 
 # Drives the app into the deferred branch: submit the request, then
@@ -767,12 +754,12 @@ sub park_in_deferred_trailers {
     return ($server, $conn, $stream_io, $client, $client_sock, $stream_id);
 }
 
-subtest 'teardown while parked: client RST during withheld flow control resolves the parked send' => sub {
+subtest 'teardown while parked: client RST during withheld flow control fails the parked send' => sub {
     reset_park_vars();
     my ($server, $conn, $stream_io, $client, $client_sock, $stream_id) =
         park_in_deferred_trailers('/park-rst');
 
-    ok(!$park_returned, 'app is genuinely parked in the deferred trailers branch before the RST')
+    ok($park_send && !$park_send->is_ready && !$park_returned, 'app is genuinely parked in the deferred trailers branch before the RST')
         or diag('app already returned before the RST -- this run cannot exercise the deferred park');
 
     $client->submit_rst_stream($stream_id, H2_CANCEL_CODE);
@@ -790,7 +777,8 @@ subtest 'teardown while parked: client RST during withheld flow control resolves
     ok($resolved, 'the parked trailers send resolved after the client RST (no hang)')
         or diag('app never returned -- the parked send() hung after the client RST');
 
-    ok(!$park_err, 'no error was raised by the released trailers send') or diag("error: $park_err");
+    is($park_send && $park_send->is_failed ? [($park_send->failure)[1,2]] : undef,
+        ['pagi.disconnected', 'client_closed'], 'the parked trailers send failed with client_closed');
     ok($park_cs, 'app captured a connection_state');
     is($park_cs->disconnect_reason, 'client_closed', 'the RST is attributed to the client');
     is($park_disconnect, 'client_closed', 'on_disconnect fired with client_closed');
@@ -800,12 +788,12 @@ subtest 'teardown while parked: client RST during withheld flow control resolves
     $loop->remove($server);
 };
 
-subtest 'teardown while parked: dropping the connection during withheld flow control resolves the parked send (C1)' => sub {
+subtest 'teardown while parked: dropping the connection during withheld flow control fails the parked send (C1)' => sub {
     reset_park_vars();
     my ($server, $conn, $stream_io, $client, $client_sock, $stream_id) =
         park_in_deferred_trailers('/park-close');
 
-    ok(!$park_returned, 'app is genuinely parked in the deferred trailers branch before the drop')
+    ok($park_send && !$park_send->is_ready && !$park_returned, 'app is genuinely parked in the deferred trailers branch before the drop')
         or diag('app already returned before the connection drop -- this run cannot exercise C1');
 
     # Drop the whole connection -- not a stream-level RST. Closing the
@@ -827,7 +815,8 @@ subtest 'teardown while parked: dropping the connection during withheld flow con
     ok($resolved, 'the parked trailers send resolved after the connection dropped (no hang) -- C1')
         or diag('app never returned -- the parked send() hung after the connection was dropped');
 
-    ok(!$park_err, 'no error was raised by the released trailers send') or diag("error: $park_err");
+    is($park_send && $park_send->is_failed ? [($park_send->failure)[1,2]] : undef,
+        ['pagi.disconnected', 'client_closed'], 'the parked trailers send failed with client_closed');
 
     $loop->remove($server);
 };
@@ -888,7 +877,7 @@ subtest 'deferred submit_trailer failure rolls back $seq and RSTs INTERNAL_ERROR
             $client_sock->sysread($buf, 16384);
             $client->mem_recv($buf) if length($buf);
         }
-        ok(!$park_returned, 'app is genuinely parked in the deferred trailers branch before release')
+        ok($park_send && !$park_send->is_ready && !$park_returned, 'app is genuinely parked in the deferred trailers branch before release')
             or diag('app already returned before release -- this run cannot exercise the deferred spy');
         is($submit_trailer_calls, 0, 'submit_trailer has not been called yet -- still parked');
 
@@ -899,7 +888,8 @@ subtest 'deferred submit_trailer failure rolls back $seq and RSTs INTERNAL_ERROR
 
     ok($park_returned, 'the app reached its return after the failed deferred trailers send');
     is($submit_trailer_calls, 1, 'the spy intercepted exactly one submit_trailer call, from the deferred path');
-    like($park_err, qr/spy: simulated deferred submit_trailer rejection/,
+    like($park_send && $park_send->is_failed ? scalar $park_send->failure : undef,
+        qr/spy: simulated deferred submit_trailer rejection/,
         "the app's send() Future failed via the deferred path's loop->later resolution");
 
     is($closed{$stream_id}, H2_INTERNAL_ERROR_CODE,

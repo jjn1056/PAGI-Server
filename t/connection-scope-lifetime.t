@@ -23,7 +23,7 @@ sub pump {
 for my $observed (0, 1) {
     my $name = $observed ? 'observed interrupted upload' : 'unobserved interrupted upload';
     subtest $name => sub {
-        my ($started, $ended, $weak_state, $token, $inside, $callbacks, $reentrant);
+        my ($started, $ended, $weak_state, $token, $inside, $callbacks, $reentrant, $failure);
         my $app = async sub {
             my ($scope, $receive, $send) = @_;
             return unless $scope->{type} eq 'http';
@@ -36,8 +36,12 @@ for my $observed (0, 1) {
                 $inside = 1;
                 my $future = $receive->();
                 $inside = 0;
-                my $event = await $future;
-                last if $event->{type} eq 'http.disconnect';
+                await Future->wait_all($future);
+                if ($future->is_failed) {
+                    $failure = [($future->failure)[1,2]];
+                    last;
+                }
+                last unless $future->get->{more};
             }
             $token = $state->disconnect_reason;
             $ended = 1;
@@ -65,6 +69,7 @@ for my $observed (0, 1) {
         ok(pump(sub { $ended && (!$observed || $callbacks) }),
             'handler and expected notification finished');
         is($token, 'client_closed', 'abnormal outcome from real EOF');
+        is($failure, ['pagi.disconnected', $token], 'the interrupted read failed with that reason');
         ok(!$reentrant, 'callback did not run inside receive call');
         my $released = pump(sub { !defined $weak_state });
         is(scalar(keys %{$server->{connections}}), 0, 'closed connection removed from registry');

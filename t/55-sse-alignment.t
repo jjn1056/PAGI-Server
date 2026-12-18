@@ -447,7 +447,7 @@ subtest 'two Accept headers, only the second carries the range -> sse' => sub {
 
 subtest 'GET SSE: single empty terminal sse.request event (design section 11.1)' => sub {
     my $first_event;
-    my $second_event;
+    my ($second, $failure, $reason);
 
     my $test_app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -464,7 +464,10 @@ subtest 'GET SSE: single empty terminal sse.request event (design section 11.1)'
         # The scope's sse.request event fires exactly once; a second
         # receive() call must not deliver another one -- it waits for the
         # client to disconnect.
-        $second_event = await $receive->();
+        $second = $receive->();
+        await Future->wait_all($second);
+        $failure = [($second->failure)[1,2]] if $second->is_failed;
+        $reason = $scope->{'pagi.connection'}->disconnect_reason;
     };
 
     my $server = create_server($test_app);
@@ -475,7 +478,7 @@ subtest 'GET SSE: single empty terminal sse.request event (design section 11.1)'
     );
 
     SKIP: {
-        skip "Cannot connect", 4 unless $sock;
+        skip "Cannot connect", 6 unless $sock;
 
         print $sock "GET / HTTP/1.1\r\n";
         print $sock "Host: 127.0.0.1:$port\r\n";
@@ -484,23 +487,24 @@ subtest 'GET SSE: single empty terminal sse.request event (design section 11.1)'
 
         $sock->blocking(0);
         my $deadline = time + 3;
-        while (time < $deadline && !$first_event) {
+        while (time < $deadline && !$second) {
             $loop->loop_once(0.1);
         }
 
         is($first_event->{type}, 'sse.request', 'first event is sse.request');
         is($first_event->{body}, '', 'GET body is empty');
         is($first_event->{more}, 0, 'GET terminal event has more=>0');
+        ok($second && !$second->is_ready, 'second receive waits for the peer to leave');
 
         close $sock;
 
         $deadline = time + 3;
-        while (time < $deadline && !$second_event) {
+        while (time < $deadline && !defined($reason)) {
             $loop->loop_once(0.1);
         }
 
-        is($second_event->{type}, 'sse.disconnect',
-            'second receive() is sse.disconnect, not a second sse.request');
+        ok(defined $reason, 'the scope recorded an abnormal end');
+        is($failure, ['pagi.disconnected', $reason], 'the second receive failed with the recorded reason');
     }
 
     $server->shutdown->get;
@@ -532,7 +536,7 @@ subtest 'POST SSE with Content-Length body delivered truthfully across multiple 
         # synchronously from inside the same read callback that just
         # completed the body, which is an unrelated connection-teardown
         # timing concern this test isn't exercising.
-        await $receive->();
+        await $scope->{'pagi.connection'}->end_future;
     };
 
     my $server = create_server($test_app);
@@ -608,7 +612,7 @@ subtest 'POST SSE with chunked Transfer-Encoding body reaches sse.request (h1)' 
         # synchronously from inside the same read callback that just
         # completed the body, which is an unrelated connection-teardown
         # timing concern this test isn't exercising.
-        await $receive->();
+        await $scope->{'pagi.connection'}->end_future;
     };
 
     my $server = create_server($test_app);
@@ -680,7 +684,7 @@ subtest 'POST SSE with Expect: 100-continue: server sends 100 Continue before bo
         # synchronously from inside the same read callback that just
         # completed the body, which is an unrelated connection-teardown
         # timing concern this test isn't exercising.
-        await $receive->();
+        await $scope->{'pagi.connection'}->end_future;
     };
 
     my $server = create_server($test_app);
@@ -1139,31 +1143,30 @@ subtest 'a reused connection serves a SECOND SSE stream, then a plain request' =
 };
 
 subtest 'abnormal mid-stream client abort still tears the connection down (control)' => sub {
-    my @seen;
+    my ($first, $failure);
     my $server = reuse_server(async sub {
         my ($scope, $receive, $send) = @_;
         await $send->({ type => 'sse.start', status => 200 });
         await $send->({ type => 'sse.send', data => 'seven' });
-        while (1) {                       # drain the request body, then block
-            my $e = await $receive->();   # until the abort delivers sse.disconnect
-            push @seen, $e;
-            last if $e->{type} ne 'sse.request';
-        }
+        $first = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $failure = [($read->failure)[1,2]] if $read->is_failed;
         return;
     });
     my $port = $server->port;
 
     my $sock = sse_socket($port);
     SKIP: {
-        skip "Cannot connect", 2 unless $sock;
+        skip "Cannot connect", 4 unless $sock;
 
         my ($stream) = read_until($sock, qr/data: seven\n/);
         like($stream, qr/data: seven\n/, 'stream was live before the abort');
         close $sock;                     # abort mid-stream
         $loop->loop_once(0.05) for 1 .. 20;
 
-        is($seen[-1]{type}, 'sse.disconnect',
-            'abnormal end delivers sse.disconnect to the application');
+        is($first->{type}, 'sse.request', 'the request was delivered before the abort');
+        is($failure, ['pagi.disconnected', 'client_closed'], 'the parked read failed on peer loss');
         is(scalar(keys %{$server->{connections}}), 0,
             'abnormal end still closes the connection');
     }
