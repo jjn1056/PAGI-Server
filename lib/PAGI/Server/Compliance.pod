@@ -45,9 +45,9 @@ management, and 71% WebSocket RFC 6455 compliance.
     | PAGI 0.6 conformance      |   122 |    122 |      0 |
     +---------------------------+-------+--------+--------+
 
-The PAGI 0.6 conformance row is the sum of the suites that pin the
-sub-spec's connection-state, refusal, terminal-event and abort rules on
-both transports: C<t/69-connection-state-protocol-scopes.t> (8),
+The PAGI 0.6 conformance row records the September 2026 run. At that time
+the suites covered connection state, refusals, terminal events and aborts
+on both transports. They included C<t/69-connection-state-protocol-scopes.t> (8),
 C<t/70-protocol-disconnect-matrix.t> (22 cells, each asserting event type,
 reason token, terminal-send settlement, and object/event agreement),
 C<t/71-http-refusal-on-protocol-scopes.t> (14), C<t/72-abort.t> (5),
@@ -66,29 +66,40 @@ across the three clean ends and both transports, a call reading the scope's
 request body when the end arrives, a call the application abandons as it
 returns, what the awaiting code finds when it resumes, and the
 transport-closed control; the other three pin the bound, a ruling rather than
-spec behaviour). The full recursive suite (C<prove -lr t/>) is 155 files and
-1051 assertions.
+spec behaviour). The full recursive suite (C<prove -lr t/>) then comprised
+155 files and 1051 assertions. The current disconnect rules follow below.
 
 
 =head1 PAGI SPECIFICATION SUPPORT
 
-PAGI::Server implements HTTP/WebSocket/SSE sub-specification B<0.7> of
-L<PAGI::Spec::Www>; every http, websocket and sse scope reports
-C<< $scope->{pagi}{spec_version} >> as C<'0.7'>. That includes
-C<cancel_on_end> on the connection object and "Sends Are Sequential". An application may issue a send before an earlier one has
-resolved, and the server processes a scope's sends in the order they were
-called, over HTTP/1.1 and HTTP/2. It implements core PAGI specification
-B<0.6> (L<PAGI::Spec>), reported as C<< $scope->{pagi}{version} >>
-C<'0.6'>: a send made after the connection has closed, or on a WebSocket
-once the server has sent a Close of its own, does no work and resolves on a
-later turn of the event loop, never within the call to C<$send>.
-    my $value = await $conn->cancel_on_end(sub { $feed->next_item });
-    return unless $conn->is_connected && defined $value;
-    await $send->({type => 'sse.send', data => $value});
+PAGI::Server reports Core B<0.7> (L<PAGI::Spec>) in
+C<< $scope->{pagi}{version} >>. HTTP, WebSocket and SSE scopes report
+WWW B<0.8> (L<PAGI::Spec::Www>) in C<< $scope->{pagi}{spec_version} >>.
+Lifespan reports B<0.3> in that field. The versions describe the protocol
+the server implements. There is no negotiation with the application.
 
-The connection releases each wait as it settles. End delivery cancels a
-pending read. The application still awaits the full send, including any
-middleware work. See L<PAGI::Upgrading> for what changed for applications.
+B<Interrupted I/O.> When a scope ends abnormally, every pending and later
+HTTP or SSE C<$receive> fails, even after the last request event or after
+the server has released an HTTP/2 stream. Every affected C<$send> fails
+on HTTP, SSE and WebSocket scopes, starting with the first interrupted
+write. Both operations use the same Future failure,
+C<($message, 'pagi.disconnected', $reason)>. The first detail is this
+scope's C<disconnect_reason>. A WebSocket reader still receives
+C<websocket.disconnect> with its close code and reason.
+
+B<Ordered sends.> On both transports, the server processes each scope's
+sends in call order. Queuing a final event leaves the scope active until
+the server finishes its output or the scope ends abnormally. A pending
+send fails as soon as its resources are safe to release. A send issued
+after an abnormal end does no work and fails on a later turn of the event
+loop. Settled Futures keep their results. Independent validation or file
+errors retain their own diagnostics. Neither success nor failure establishes
+how many bytes the client received.
+
+B<Application lifetime.> The server retains the application Future through
+cleanup, subject to the shutdown deadline. The application still owns its
+middleware, transactions and background work. See L<PAGI::Upgrading>,
+L<PAGI::Spec/Send Completion Contract> and L<PAGI::Spec::Www/"Interrupted I/O">.
 
 Of the capabilities the spec leaves optional, PAGI::Server implements, on
 both HTTP/1.1 and HTTP/2:
@@ -112,40 +123,29 @@ advertise it is a ruling; see L</"PAGI SPECIFICATION RULINGS">).
 The lifespan protocol runs in C<auto> or C<on> mode; see C<lifespan_mode> in
 L<PAGI::Server>.
 
-Outbound events are validated against the spec and malformed ones rejected
-unconditionally, on every send path, in every environment.
+While the scope is active the server validates outbound events in every
+environment. After an abnormal end a new send reports the interruption
+before inspecting its payload.
 
 =head1 PAGI SPECIFICATION RULINGS
 
-L<PAGI::Spec::Www> 0.6 leaves a small number of behaviours to the server. This
-section records, in one place, how PAGI::Server decides each of them, so that a
-framework or application built on this server knows what it will observe. Each
-ruling names the spec text that leaves it open and the test that pins the
-choice. Nothing here restates a rule the spec already makes; for those, read
-the spec.
+These are the choices L<PAGI::Spec::Www> leaves to the server.
 
 =over 4
 
-=item * B<A bound on how many receives are answered with the scope's end.>
-L<PAGI::Spec::Www/"Meaning per scope">, under "Receiving after the scope's
-end", has every receive made after the scope ended report that end, and then
-leaves the volume to the server: "A server MAY bound how many receives it
-answers this way on one scope, as a guard against a receive loop that never
-checks for the end, failing the receive once its documented bound is exceeded;
-the bound and its default are the server's to choose and document."
-PAGI::Server's bound is C<max_disconnect_receives>, 100 by default; C<0> is
-unbounded. What counts is every answer the server B<synthesizes> after the
-scope has ended, clean or abnormal alike: the reasonless C<sse.disconnect> or
-C<http.disconnect> that reports a clean end the application produced, and the
-re-delivered disconnect event of an abnormal one. Neither the scope's one
-queued disconnect event, which a C<receive()> takes off the queue, nor a
-C<receive()> already pending when the scope ended -- an ordinary delivery, not
-a repeat request for the end -- is counted. Past the bound the C<receive()>
-Future fails with "receive() called I<N> times after the scope ended; the
-application is not checking for it (PAGI::Server
-max_disconnect_receives=I<max>)", which raises inside an C<async sub>, and one
-error line naming the scope and the transport is logged for the scope; later
-calls fail silently. Measured on 2026-09-10: an application whose receive loop
+=item * B<Repeated terminal events.> The C<max_disconnect_receives>
+limit defaults to 100 per scope. Set it to C<0> for unlimited re-delivery.
+It counts repeated WebSocket disconnect events and the reasonless
+C<http.disconnect> and C<sse.disconnect> events returned after a clean end.
+A queued WebSocket event and reads already pending at the end do not
+count. After an abnormal HTTP or SSE end every read still fails with
+C<pagi.disconnected>, regardless of this setting.
+
+Past the limit the server fails the receive and logs one error naming
+the scope and transport. Further calls fail without another limit warning.
+See L<PAGI::Spec::Www/"Meaning per scope">.
+
+In a test on 2026-09-10, an application whose receive loop
 never checked for the event ran 900,825 iterations inside a single turn of the
 event loop, during which a second, unrelated HTTP client on the same process
 received no response at all. Set through
@@ -211,12 +211,15 @@ content -- the same measure C<max_body_size> documents in L<PAGI::Server>.
 Pinned across C<t/69>, C<t/71>, C<t/72>, C<t/80>, C<t/http2/31> and
 C<t/http2/45>.
 
-=item * B<Error logging.> The spec says the server SHOULD log an incomplete
-response or a missing response at error level. PAGI::Server logs exactly one
-line per such scope, names the condition and the transport, and logs nothing
-when the client had already disconnected or the application ended the scope
-with C<abort>. Every conformance suite above asserts the exact count of such
-lines, so an unasserted line is a test failure.
+=item * B<Error logging.> An application that returns without starting
+or completing a response on a live scope gets one error log entry.
+An interruption already recorded on the scope explains a missing or
+truncated response. A C<pagi.disconnected> failure with first detail
+C<client_closed> on a scope that recorded C<client_closed> is an ordinary
+departure. The server generates no error response or application error
+for it. Other matching interruptions retain their own diagnostics.
+The server reports independent exceptions, including a failed rollback
+or audit after the client left. See C<t/disconnect-application.t>.
 
 =item * B<Extension advertisement is truthful.> The spec does not say which
 extensions a scope's C<extensions> hash should name. PAGI::Server names only
@@ -227,12 +230,17 @@ removed on non-TLS ones regardless of configuration; any other configured
 key passes through unchanged. Pinned by C<t/07-extensions.t>, C<t/08-tls.t>
 and C<t/http2/29-fullflush-cancel.t>.
 
-=item * B<Access log for an aborted handshake.> An C<abort> before
-C<websocket.accept> or C<sse.start> produces no HTTP status, and the access
-log records the status field as C<->. Observed in C<t/72-abort.t> row 1.
+=item * B<Interrupted requests in the access log.> With access logging
+enabled, each interrupted request gets one entry. The server keeps the
+status it accepted. An interruption before response start has status
+C<-> in text and C<null> in JSON. The text presets append
+C<disconnect_reason=...> on interruption and JSON includes the
+C<disconnect_reason> field. Use C<%X> in a custom format for the reason
+or C<-> on a clean end. Byte counts cannot establish what the peer received.
+See C<t/44-access-log-format.t> and C<t/http2/50-access-log.t>.
 
 =item * B<The application-initiated WebSocket closing handshake is a bounded
-wait, not an eager clean end.> L<PAGI::Spec::Www/"Meaning per scope"> (L857-869)
+wait, not an eager clean end.> L<PAGI::Spec::Www/"Meaning per scope">
 says receiving a peer Close frame advances the closing handshake but does not
 alone establish a clean end, that sending C<websocket.close> likewise initiates
 the handshake without completing it, and that the server MUST bound the wait for
@@ -537,12 +545,18 @@ by the server, which use the async worker pool (L<PAGI::Server::AsyncFile>)
 for files larger than C<sync_file_threshold>; a C<fh> body bypasses that
 pool regardless of size.
 
+If a client leaves during a worker read, the server lets that read finish,
+discards its bytes and requests no more. A pending receive can fail while
+the read is still in flight. Keep a borrowed C<fh> open until its send
+settles. A queued send that never got its turn leaves its payload untouched.
+
 =head2 Transport Flow Control (pagi.transport)
 
 PAGI exposes outbound flow-control introspection to applications through the
 C<pagi.transport> scope key (see L<PAGI::Spec::Www/"Transport Flow Control">):
 C<buffered_amount>, the high/low watermarks, and the
-C<on_high_water>/C<on_drain> backpressure callbacks. Over HTTP/2 the handle
+C<on_high_water>/C<on_drain> backpressure callbacks. Each callback method
+returns its own removable registration. Over HTTP/2 the handle
 measures the B<per-stream> send backlog, so each multiplexed stream is bounded
 independently.
 
@@ -557,14 +571,10 @@ surface and semantics -- C<buffered_amount>, the high/low watermarks,
 C<on_high_water>/C<on_drain> -- whether the connection is HTTP/1.1 or
 HTTP/2.
 
-C<on_drain> fires only for a genuine drain -- the buffer actually falling
-back below the low mark -- on both transports. Tearing a connection down
-while the buffer is still above the high mark (client disconnect, timeout,
-server shutdown, ...) does not fire C<on_drain>: the connection is going
-away, not draining. A producer parked on the blocking backpressure path
-(a C<$send> awaiting the buffer to drain) still resumes on teardown, so no
-coroutine is left hanging; only the app-facing hysteresis callback is
-withheld.
+On both transports C<on_drain> fires only when the buffer falls back below
+the low mark. If the scope ends abnormally while a send is waiting for
+drain, that send fails with C<pagi.disconnected>. Teardown alone never
+fires C<on_drain>.
 
 =head2 WebSocket over HTTP/2 (RFC 8441)
 
@@ -593,8 +603,9 @@ leaves the close code to the server, PAGI::Server uses the RFC 6455 section
 for invalid UTF-8, and C<1008> (policy violation) when the stream's receive
 queue overflows C<max_receive_queue>. The event is queued exactly once per
 stream, whichever closure path fires first; a further C<receive()> resolves
-with the same event again, with a peer's Close code and text intact, and a
-completed refusal delivers none (see L</"PAGI SPECIFICATION RULINGS">).
+with the same event again, with a peer's Close code and text intact.
+After a completed HTTP refusal, a receive returns exactly
+C<< { type => 'http.disconnect' } >>.
 Pinned by C<t/http2/31> (queued once, proven through
 C<max_disconnect_receives>), C<t/http2/43-receive-after-stream-end.t>
 (re-delivery), C<t/70-protocol-disconnect-matrix.t> (every scope type
@@ -623,16 +634,15 @@ a trailer block carries no C<TE>-with-C<trailers> carve-out -- RFC 9110
 section 6.6.2 forbids every connection-specific field from a trailer section
 outright, so a trailer-borne C<TE> is stripped unconditionally.
 
-Because the trailing C<HEADERS> must not be submitted ahead of body data the
-peer hasn't yet received, a C<send()> carrying C<http.response.trailers> can
-remain pending for as long as the peer withholds HTTP/2 flow-control window
-on the still-draining body: trailers participate in the same per-stream
-backpressure as ordinary body sends. The Future still resolves once nghttp2
-accepts the trailing C<HEADERS> submission, the same "accepted, not
-necessarily delivered" semantics every other HTTP/2 send Future uses.
+The trailing C<HEADERS> must follow the body. While the peer withholds
+flow-control credit, the trailers send can stay pending. It succeeds
+when nghttp2 accepts the trailing headers. If a reset interrupts the
+wait, or the application calls C<$send> after that reset, the trailers
+send fails with C<pagi.disconnected>. See C<t/http2/35-trailers.t>.
 
-A response that declares C<trailers =E<gt> 1> and then returns, or throws,
-without ever sending C<http.response.trailers> is an incomplete response
+If an application declares C<trailers =E<gt> 1> and returns or throws while
+the scope is still active, omitting C<http.response.trailers> leaves the
+response incomplete
 under the same rule that governs an unsent terminal body chunk (see
 "Application Left a Response Incomplete" below): the stream is reset
 (C<RST_STREAM>, C<INTERNAL_ERROR>) rather than left open or closed as if
@@ -686,13 +696,12 @@ in the first place (see "HTTP/2 Trailers" above).
 
 =head2 Connection State (pagi.connection)
 
-PAGI::Server provides C<pagi.connection> on every scope, on both
-transports, with every accessor L<PAGI::Spec::Www/"Connection State">
-requires, marked before any pending C<receive()> is resumed and carrying the
-same token as the scope's disconnect event. On HTTP/2 each stream has its
-own object; a whole-connection teardown (shutdown, socket error) records the
-connection-level reason on every stream still open, so a stream
-mid-response when the connection dies still reports why. Coverage:
+Each HTTP, SSE and WebSocket scope has its own C<pagi.connection>.
+The server records the scope's outcome before waking pending I/O.
+An interrupted operation reports the same reason as the object. A peer's
+WebSocket Close text is protocol data and can differ from that reason.
+A reset ends only its HTTP/2 stream. Losing the connection ends every
+stream still active on it. See L<PAGI::Server::ConnectionState>,
 C<t/69-connection-state-protocol-scopes.t>, C<t/70-protocol-disconnect-matrix.t>
 (agreement asserted per cell), C<t/http2/30-connection-state.t>,
 C<t/72-abort.t> and C<t/http2/41-abort.t> (C<abort> on every scope type,
@@ -700,14 +709,12 @@ including a send parked on backpressure and a sibling HTTP/2 stream that
 survives), C<t/69>, C<t/55-sse-alignment.t>, C<t/http2/24-incomplete-response.t>
 and C<t/http2/42-d13-incomplete-session.t> (responses left incomplete).
 
-Two details the spec leaves to the server:
-
 =over 4
 
-=item * C<disconnect_future> returns a fresh Future on every call; cancelling
-one affects nothing else. After an abnormal end it is already resolved with the reason;
-after a clean end it stays pending forever, since there is no reason to
-resolve it with.
+=item * C<end_future> resolves with the reason on an abnormal end and
+C<undef> on a clean end. C<disconnect_future> stays pending after a clean
+end. Each call creates a separate observer. Cancelling it leaves all other
+observers and protocol I/O alone.
 
 =item * C<write_timeout> is produced by the server's C<write_timeout> option
 (default 60 seconds): a connection whose client takes none of the bytes
@@ -965,11 +972,10 @@ whichever closure path fires first, with the C<code> / C<reason> pairs
 L<PAGI::Spec::Www/"Disconnect - receive event"> defines and the same
 server-chosen codes as on HTTP/2 (C<1002> / C<1007> for protocol faults,
 C<1008> for a receive-queue overflow). A drop before C<websocket.accept> is
-one of those paths, never an C<http.disconnect>. A further C<receive()>
-resolves with the same event again, whether or not the socket is still
-open: after a peer's Close frame the server completes the handshake and
-keeps the connection open until the application returns. A completed
-refusal delivers no event (see L</"PAGI SPECIFICATION RULINGS">). Pinned by
+one of those paths. Further calls return the same WebSocket event, subject
+to C<max_disconnect_receives>. A completed HTTP refusal queues no WebSocket
+event. Pending and later receives return C<< { type => 'http.disconnect' } >>.
+Pinned by
 C<t/69-connection-state-protocol-scopes.t>, C<t/70-protocol-disconnect-matrix.t>
 and C<t/76-h1-receive-after-disconnect.t>.
 
@@ -1076,10 +1082,15 @@ before delivering the (one-shot) C<sse.request> event, so a body still
 arriving across frames is never reported early behind a truthful-looking
 C<more =E<gt> 0>;
 
-=item * an empty-body request receives one empty terminal event, and
-disconnect stays observable once the body is complete.
+=item * An empty request body produces one empty terminal request event.
 
 =back
+
+Only C<sse.request> with C<more> false or absent completes the input.
+A final event may carry bytes. Interruption fails the affected receive
+even before C<sse.start>. If the application completes a response before
+reading the final request event, the clean end of the scope does not
+establish that the application received the whole body.
 
 =head2 Per-Stream HTTP/2 Keepalive and Idle Timeout
 
@@ -1232,19 +1243,19 @@ B<completed refusal> (it always closes the connection -- no event stream was
 ever started -- and tells a pooling client so with an explicit
 C<Connection: close> header), and any B<abnormal> end (client disconnect,
 idle timeout, write error, C<abort>, or a stream the application abandoned
-without C<sse.close>). An abnormal end is also the only thing that delivers
-C<sse.disconnect> to the application; a clean end never does. This includes a
-completed refusal: it is not an abnormal end, so it delivers no
-C<sse.disconnect> either -- an application that calls C<receive()> again after
-its refusal response has already finished (before returning) gets no event at
-all; the call parks rather than resolving with a synthesized disconnect.
+without C<sse.close>).
+
+A completed C<sse.close> or HTTP refusal wakes pending receives and
+answers later ones with exactly C<< { type => 'sse.disconnect' } >>.
+A refusal queues no extra event. An abnormal end fails pending and
+later receives with C<pagi.disconnected>.
 
 A refusal streams like any other HTTP body: with C<more =E<gt> 1> the server
 writes each chunk as it is sent rather than buffering the response until the
 application finishes, and the connection closes once the refusal's terminal
 event has been written.
 
-An application that returns without ever answering the request at all --
+An application that returns on a live scope without answering the request --
 no C<sse.start> and no refusal -- does not reach the keep-alive path. That is
 the same protocol error the plain HTTP path reports: the server logs one error
 line, synthesizes a C<500> response if the client is still connected, logs the

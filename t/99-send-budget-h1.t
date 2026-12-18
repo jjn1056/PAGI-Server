@@ -319,13 +319,20 @@ sub endless_streams {
             # Twelve sends at once: with the count spent, four go through and eight are held.
             $state->{burst} = [map { $send->({ type => 'http.response.body', body => $LINE, more => 1 }) } 1 .. 12];
             await($state->{parked} = $loop->new_future);
-            await $send->({ type => 'http.response.body', body => '' });
+            await Future->wait_all(@{$state->{burst}});
+            $state->{burst_reason} = $scope->{'pagi.connection'}->disconnect_reason;
             return;
         }
         until ($state->{stop}) {
             $state->{current}{$id} = $send->({ type => 'http.response.body', body => $LINE, more => 1 });
             $state->{count}{$id}++;
-            await $state->{current}{$id};
+            my $write = $state->{current}{$id};
+            await Future->wait_all($write);
+            if ($write->is_failed) {
+                $state->{failure}{$id} = [($write->failure)[1,2]];
+                $state->{reason}{$id} = $scope->{'pagi.connection'}->disconnect_reason;
+                return;
+            }
         }
         $state->{finished}++;
         await $send->({ type => 'http.response.body', body => '' });
@@ -338,34 +345,39 @@ sub endless_streams {
     return ($server, @clients);
 }
 
-subtest 'a held send resolves when its client leaves' => sub {
+subtest 'a held send fails when its client leaves' => sub {
     my %state;
     my ($server, @clients) = endless_streams(51, \%state);
     # Stream 0 has just had its turn: its next send is held with fifty scopes ahead of it.
     my $was = $state{count}{0};
     pump_until(sub { $state{count}{0} > $was });
     my $held = $state{current}{0};
+    my $issued = $state{count}{0};
     ok(!$held->is_ready, 'the send is held');
     $clients[0]->{leave}->();
     $loop->loop_once(0.01) for 1 .. 5;
-    ok($held->is_done, 'five loop turns after its client left, it has resolved, not failed');
+    ok($held->is_failed, 'five loop turns after its client left, the held send has failed');
+    like($state{reason}{0}, qr/^(?:client_closed|read_error|write_error)$/, 'the scope reports peer loss');
+    is($state{failure}{0}, ['pagi.disconnected', $state{reason}{0}], 'the failure matches the scope');
+    is($state{count}{0}, $issued, 'the producer issued no further send');
     $state{stop} = 1;
-    pump_until(sub { ($state{finished} // 0) >= 50 });
+    ok(pump_until(sub { ($state{finished} // 0) >= 50 }), 'all other applications finished');
     $_->{leave}->() for @clients[1 .. $#clients];
     stop_server($server);
 };
 
-subtest 'held sends resolve at graceful shutdown' => sub {
+subtest 'held sends fail at the shutdown deadline' => sub {
     my %state;
     my ($server, @clients) = endless_streams(100, \%state);
     my $shutdown = $server->shutdown;
     ok(pump_until(sub { $shutdown->is_ready }, 5), 'the server stops (shutdown_timeout is 1 s)');
-    # With a hundred scopes queued and one served per loop turn, five turns
-    # are far too few for the queue to reach them: an application gets to its
-    # end here only because closing its connection resolved its held send.
+    # The queue cannot serve a hundred scopes in five turns. Each handler
+    # must resume because shutdown ended its scope.
     $state{stop} = 1;
     $loop->loop_once(0.01) for 1 .. 5;
-    is($state{finished}, 100, 'five loop turns later every application has run to its end');
+    is([map { $state{failure}{$_} } 0 .. 99],
+        [ (['pagi.disconnected', 'server_shutdown']) x 100 ],
+        'within five loop turns all 100 applications saw the shutdown failure');
     $_->{leave}->() for @clients;
     $loop->remove($server);
 };
@@ -497,8 +509,7 @@ subtest 'a callback that dies on a held send does not strand the others' => sub 
     stop_server($server);
 };
 
-# The same death when the held sends are resolved by their client leaving, not
-# by the queue being served.
+# The same callback failure when the client leaves while the sends are held.
 subtest 'a callback that dies on a held send when its client leaves does not strand the others' => sub {
     my %state;
     my ($server, @clients) = endless_streams(50, \%state);
@@ -507,19 +518,23 @@ subtest 'a callback that dies on a held send when its client leaves does not str
     pump_until(sub { $state{burst} }) or die "the burst never ran\n";
     my @held = grep { !$_->is_ready } @{ $state{burst} };
     cmp_ok(scalar @held, '>=', 2, scalar(@held) . ' of its twelve sends are held');
-    $held[0]->on_done(sub { die "callback boom\n" });
+    $held[0]->on_fail(sub { die "callback boom\n" });
     $burst->{leave}->();
     my $escaped;
     for my $turn (1 .. 5) { eval { $loop->loop_once(0.01); 1 } or $escaped = $@ }
     is($escaped, undef, 'the death does not reach the event loop');
-    is(scalar(grep { !$_->is_done } @held), 0, 'five loop turns after its client left, every held send has resolved');
+    is(scalar(grep { !$_->is_failed } @held), 0, 'all held sends failed within five loop turns');
     is([map { "$_->{level}: $_->{message}" } grep { $_->{message} =~ /callback boom/ } @log],
         ["error: PAGI application error in a callback on a send's Future: callback boom"],
         'and the death was logged once, as an error');
     @log = grep { $_->{message} !~ /callback boom/ } @log;
     $state{stop} = 1;
     $state{parked}->done;
-    pump_until(sub { ($state{finished} // 0) >= 50 });
+    ok(pump_until(sub { ($state{finished} // 0) >= 50 }), 'all other applications finished');
+    like($state{burst_reason}, qr/^(?:client_closed|read_error|write_error)$/, 'the burst ended on peer loss');
+    is([map { $_->is_failed ? [($_->failure)[1,2]] : undef } @held],
+        [ (['pagi.disconnected', $state{burst_reason}]) x @held ],
+        'every interrupted send kept its own failure despite the callback exception');
     $_->{leave}->() for @clients;
     stop_server($server);
 };

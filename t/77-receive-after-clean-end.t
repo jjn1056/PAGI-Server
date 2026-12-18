@@ -221,7 +221,12 @@ sub clean_end_app {
             $arm->();
         }
 
-        $obs->{answer}  = await bounded_wait($under_test);
+        if ($case eq 'client_drop') {
+            await bounded_wait(Future->wait_all($under_test));
+            $obs->{failure} = [($under_test->failure)[1,2]] if $under_test->is_failed;
+        } else {
+            $obs->{answer} = await bounded_wait($under_test);
+        }
         $obs->{pending} = $under_test->is_ready ? 0 : 1;
         $obs->{object}  = {
             is_connected      => $cs->is_connected ? 1 : 0,
@@ -422,6 +427,7 @@ sub describe {
 
 sub h1_request {
     my ($case) = @_;
+    return "GET / HTTP/1.1\r\nHost: x\r\n\r\n" if $case eq 'http';
     return "GET /socket HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
          . "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
          . MIME::Base64::encode_base64('0123456789abcdef', '') . "\r\n\r\n"
@@ -508,6 +514,8 @@ sub h1_run {
 
 sub h2_submit {
     my ($client, $case) = @_;
+    return $client->submit_request(method => 'GET', path => '/', scheme => 'http',
+        authority => 'localhost') if $case eq 'http';
     return $client->submit_request(
         method => 'CONNECT', path => '/socket', scheme => 'https',
         authority => 'localhost',
@@ -558,6 +566,7 @@ sub h2_run {
     my $conn = PAGI::Server::Connection->new(
         stream => $stream, app => $app, protocol => $protocol, server => $server,
         max_disconnect_receives => $server->{max_disconnect_receives},
+        %{ $opt{server_opts} // {} },
         h2_protocol => $server->{http2_protocol}, alpn_protocol => 'h2',
     );
     $server->add_child($stream);
@@ -1134,31 +1143,143 @@ for my $transport (qw(h1 h2)) {
 # 8. Control: an end the transport imposed still carries its reason
 # ============================================================
 
-subtest 'h1: a client that drops mid-stream still delivers sse.disconnect' => sub {
+subtest 'h1: a client that drops mid-stream fails the SSE read' => sub {
     my ($before) = h1_run('client_drop', 'pending');
 
     is($before->{returned}, 1, 'the application ran to the end');
-    is($before->{answer}{type}, 'sse.disconnect', 'the pending receive answered with the event');
-    like($before->{answer}{reason}, qr/^(?:client_closed|read_error)$/,
-        'carrying the reason the scope recorded');
+    my $reason = $before->{object}{disconnect_reason};
+    like($reason, qr/^(?:client_closed|read_error)$/, 'the scope records peer loss');
+    is($before->{failure}, ['pagi.disconnected', $reason], 'the receive failed with that reason');
     is($before->{object}{is_connected}, 0, 'the object reports the disconnect');
-    is($before->{object}{disconnect_reason}, $before->{answer}{reason},
-        'and agrees with the event on the reason');
     ok(!$ALARM_FIRED, 'no pump needed its alarm');
 };
 
-subtest 'h2: a client that drops mid-stream still delivers sse.disconnect' => sub {
+subtest 'h2: a client that drops mid-stream fails the SSE read' => sub {
     skip_all 'HTTP/2 not available' unless $have_h2;
     my ($before) = h2_run('client_drop', 'pending');
 
     is($before->{returned}, 1, 'the application ran to the end');
-    is($before->{answer}{type}, 'sse.disconnect', 'the pending receive answered with the event');
-    like($before->{answer}{reason}, qr/^(?:client_closed|read_error)$/,
-        'carrying the reason the scope recorded');
+    my $reason = $before->{object}{disconnect_reason};
+    like($reason, qr/^(?:client_closed|read_error)$/, 'the scope records peer loss');
+    is($before->{failure}, ['pagi.disconnected', $reason], 'the receive failed with that reason');
     is($before->{object}{is_connected}, 0, 'the object reports the disconnect');
-    is($before->{object}{disconnect_reason}, $before->{answer}{reason},
-        'and agrees with the event on the reason');
     ok(!$ALARM_FIRED, 'no pump needed its alarm');
 };
+
+# The send sequence reserves the final position as soon as the app calls
+# send. A receive must still wait for the send occupying that position.
+for my $version (1, 2) {
+    subtest "HTTP/$version: queued output does not end a request" => sub {
+        skip_all 'HTTP/2 not available' if $version == 2 && !$have_h2;
+        my $run = $version == 2 ? \&h2_run : \&h1_run;
+
+        subtest 'trailers queued behind a failed file' => sub {
+            my %watch;
+            my $file = Future->new;
+            no warnings 'redefine';
+            local *PAGI::Server::AsyncFile::read_file_chunked = sub { $file };
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                my $state = $scope->{'pagi.connection'};
+                await $receive->();
+                await $send->({ type => 'http.response.start', status => 200,
+                    headers => [], trailers => 1 });
+                my $body = $send->({ type => 'http.response.body', file => __FILE__ });
+                my $trailers = $send->({ type => 'http.response.trailers',
+                    headers => [['x-result', 'stale']] });
+                my $read = $receive->();
+                $file->fail("file read failed\n");
+                ok($body->is_failed, 'file send failed');
+                ok($trailers->is_failed, 'dependent trailers failed with the body');
+                ok(!$read->is_ready && $state->is_connected, 'recovery is still possible');
+                if ($trailers->is_failed) {
+                    await $send->({ type => 'http.response.body', body => 'fallback' });
+                    await $send->({ type => 'http.response.trailers',
+                        headers => [['x-result', 'recovered']] });
+                    is(await $read, { type => 'http.disconnect' }, 'replacement ended the scope');
+                    ok($state->response_complete, 'replacement succeeded');
+                }
+                $watch{returned} = 1;
+            };
+            my (undef, undef, $wire, $headers) = $run->('http', undef, app => $app,
+                watch => \%watch, settled => sub { $watch{returned} },
+                server_opts => { sync_file_threshold => 0 });
+            like($wire, qr/fallback/, 'received the replacement body');
+            if ($version == 1) {
+                unlike($wire, qr/stale/, 'no premature trailers');
+                like($wire, qr/x-result:\s*recovered/i, 'fresh trailers');
+            } else {
+                is($headers->{'x-result'}, 'recovered', 'fresh trailers');
+            }
+        };
+
+        for my $case (qw(file parked_file trailers chunks)) {
+            subtest $case => sub {
+                my ($first_gate, $last_gate) = (Future->new, Future->new);
+                my @drains = ($first_gate, $last_gate);
+                my %watch;
+                my $completions = 0;
+                # Control the two suspension points without depending on
+                # disk speed, TCP buffer sizes or the order of loop turns.
+                no warnings 'redefine';
+                local *PAGI::Server::AsyncFile::read_file_chunked = async sub {
+                    my (undef, undef, undef, $emit) = @_;
+                    await $first_gate;
+                    my $write = $emit->('x');
+                    await $write if $write;
+                    return 1;
+                };
+                local *PAGI::Server::Connection::_wait_for_drain = sub { shift @drains };
+                local *PAGI::Server::Connection::_h2_wait_for_stream_drain = sub { shift @drains };
+
+                my $app = async sub {
+                    my ($scope, $receive, $send) = @_;
+                    my $state = $scope->{'pagi.connection'};
+                    $state->on_complete(sub { ++$completions });
+                    await $receive->();
+                    await $send->({ type => 'http.response.start', status => 200,
+                        headers => [], trailers => $case eq 'trailers' ? 1 : 0 });
+                    my ($first, $last, $read);
+                    if ($case eq 'chunks') {
+                        # HTTP/2 begins streaming on the first body.
+                        await $send->({ type => 'http.response.body', body => 'init', more => 1 })
+                            if $version == 2;
+                        $read = $receive->();
+                        $first = $send->({ type => 'http.response.body', body => 'a', more => 1 });
+                        $last = $send->({ type => 'http.response.body', body => 'b', more => 0 });
+                    } else {
+                        $read = $receive->() if $case eq 'parked_file';
+                        $first = $send->({ type => 'http.response.body', file => __FILE__, length => 1 });
+                        $last = $case eq 'trailers'
+                            ? $send->({ type => 'http.response.trailers', headers => [['x-test', 'ok']] })
+                            : $first;
+                        $read //= $receive->();
+                    }
+                    ok(!$first->is_ready && !$last->is_ready, 'output is blocked');
+                    ok(!$read->is_ready, 'receive waits for output');
+                    $first_gate->done;
+                    if ($case eq 'chunks') {
+                        ok($first->is_done && !$last->is_ready, 'only the first chunk finished');
+                        ok($state->is_connected && !$state->response_complete, 'still sending');
+                        ok(!$read->is_ready, 'the final chunk is still blocked');
+                        $last_gate->done;
+                    }
+                    await $first;
+                    await $last;
+                    ok($state->response_complete, 'the final send completed the request');
+                    is(await $read, { type => 'http.disconnect' }, 'receive saw the clean end');
+                    $watch{returned} = 1;
+                };
+                $run->('http', undef, app => $app, watch => \%watch,
+                    settled => sub { $watch{returned} },
+                    server_opts => $case eq 'chunks'
+                        ? { write_high_watermark => 0 }
+                        : { sync_file_threshold => 0 });
+                ok($watch{returned}, 'application finished');
+                is($completions, 1, 'one completion callback');
+            };
+        }
+    };
+}
 
 done_testing;

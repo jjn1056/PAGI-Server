@@ -6,33 +6,16 @@
 # Note: Safari buffers chunked responses until complete (WebKit limitation).
 # Use SSE or WebSockets for cross-browser progressive rendering.
 
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
-# Drain the request body - keeps reading http.request events until
-# we get one with more => 0 (end of body) or a non-request event.
-# The await yields control to the event loop - this is NOT blocking.
-async sub drain_request {
-    my ($receive) = @_;
-
-    while (1) {
-        my $event = await $receive->();
-        # Exit if not a request event (e.g., http.disconnect)
-        last if $event->{type} ne 'http.request';
-        # Exit if this is the final body chunk
-        last unless $event->{more};
-    }
-}
-
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
-
-    # First, drain any request body
-    await drain_request($receive);
+    my $conn = $scope->{'pagi.connection'};
+    $conn->on_disconnect(sub ($reason, $detail) {
+        warn "Client left early: $reason\n";
+    });
 
     # Start the response with chunked encoding and trailers
     await $send->({
@@ -42,34 +25,20 @@ async sub app {
         trailers => 1,
     });
 
-    my @chunks = (
-        "Chunk 1\n",
-        "Chunk 2\n",
-        "Chunk 3\n",
-    );
+    my $chunks = 3;
+    for my $n (1 .. $chunks) {
+        my $more = $n < $chunks ? 1 : 0;
+        await $send->({
+            type => 'http.response.body',
+            body => "Chunk $n\n",
+            more => $more,
+        });
 
-    # Start a task that waits for client disconnect.
-    # This returns a Future that completes when http.disconnect is received.
-    my $disconnect_future = $receive->();
-
-    for my $i (0 .. $#chunks) {
-        my $body = $chunks[$i];
-        my $more = ($i < $#chunks) ? 1 : 0;
-
-        # Check if client disconnected before sending
-        if ($disconnect_future->is_ready) {
-            warn "Client disconnected before all chunks sent\n";
-            return;
-        }
-
-        await $send->({ type => 'http.response.body', body => $body, more => $more });
+        # This sleep is deliberately unguarded. If the client leaves, it
+        # still runs. A second is cheap here. Your app might check
+        # $conn->is_connected before generating an expensive chunk, but
+        # still finish a required audit write.
         await Future::IO->sleep(1) if $more;
-    }
-
-    # Check disconnect before sending trailers
-    if ($disconnect_future->is_ready) {
-        warn "Client disconnected before trailers\n";
-        return;
     }
 
     await $send->({

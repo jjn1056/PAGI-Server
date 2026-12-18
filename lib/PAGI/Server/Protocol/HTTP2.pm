@@ -454,6 +454,13 @@ sub _init_nghttp2_session {
                     }
                 }
 
+                # nghttp2's close callback alone cannot distinguish an
+                # inbound RST_STREAM(NO_ERROR) from successful completion.
+                if ($type == 3) {  # RST_STREAM, RFC 9113 section 6.4
+                    my $stream = $weak_self->{streams}{$stream_id};
+                    $stream->{peer_reset} = 1 if $stream;
+                }
+
                 # GOAWAY frame = the peer is ending the connection itself, so
                 # whatever nghttp2 said about the peer's frames on the way is
                 # not why the session ended. The connection needs that fact to
@@ -734,6 +741,13 @@ C<http.response.start>, so there is no honest way to finish the body.
 sub submit_rst_stream {
     my ($self, $stream_id, $error_code) = @_;
     return $self->{nghttp2}->submit_rst_stream($stream_id, $error_code);
+}
+
+# Available to the connection during on_close, before stream removal.
+sub _peer_reset {
+    my ($self, $stream_id) = @_;
+    my $stream = $self->{streams}{$stream_id};
+    return $stream && $stream->{peer_reset};
 }
 
 =head2 get_stream_remote_close

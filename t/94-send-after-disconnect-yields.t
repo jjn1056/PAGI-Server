@@ -1,14 +1,7 @@
 #!/usr/bin/env perl
 
-# PAGI::Spec "Send Completion Contract", over HTTP/1.1: a send issued after
-# an abnormal end does no work and resolves successfully, but from the event
-# loop, never within the call to $send. Its Future settles after the scope's
-# terminal notifications, which were queued on the loop first.
-#
-# What that buys: a body whose only waits are sends, raced against
-# disconnect_future, stops once the client leaves. Were each such send done
-# at once, the body would never return to the loop, the news could not be
-# delivered, and it would run to its end.
+# Each late send fails from the loop. No race against a disconnect observer
+# is needed for a producer awaiting only sends. Clean WS Close stays separate.
 
 use strict;
 use warnings;
@@ -81,7 +74,7 @@ sub export_body {
     }->();
 }
 
-subtest 'a send-only body raced against disconnect_future stops when the client leaves' => sub {
+subtest 'a send-only body stops when the client leaves' => sub {
     my %obs = (sent => 0, sent_after_leave => 0);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -90,8 +83,10 @@ subtest 'a send-only body raced against disconnect_future stops when the client 
         await $send->({ type => 'http.response.start', status => 200,
             headers => [['content-type', 'text/plain']] });
         my $export = export_body($send, $conn, \%obs);
-        await Future->wait_any($export, $conn->disconnect_future);
-        $obs{export_cancelled} = $export->is_cancelled ? 1 : 0;
+        $obs{ready_in_call} = $export->is_ready;
+        await Future->wait_all($export);
+        $obs{failure} = [($export->failure)[1,2]] if $export->is_failed;
+        $obs{reason} = $conn->disconnect_reason;
         $obs{done} = 1;
     };
 
@@ -110,8 +105,8 @@ subtest 'a send-only body raced against disconnect_future stops when the client 
     close $sock;
 
     ok(pump_until(sub { $obs{done} }, 30), 'the application finished');
-    is($obs{export_cancelled}, 1, 'the body was cancelled, not run to its end')
-        or diag "sent=$obs{sent} of 20000";
+    is($obs{failure}, ['pagi.disconnected', $obs{reason}], 'failure propagated at await');
+    ok(!$obs{ready_in_call}, 'send yielded');
     cmp_ok($obs{sent_after_leave}, '<=', 1, 'at most one send after the client left')
         or diag "sent_after_leave=$obs{sent_after_leave}";
 
@@ -129,8 +124,10 @@ subtest 'a body that starts after the client left stops at its first send' => su
             headers => [['content-type', 'text/plain']] });
         await $gate;   # a slow query, during which the client gives up
         my $export = export_body($send, $conn, \%obs);
-        await Future->wait_any($export, $conn->disconnect_future);
-        $obs{export_cancelled} = $export->is_cancelled ? 1 : 0;
+        $obs{ready_in_call} = $export->is_ready;
+        await Future->wait_all($export);
+        $obs{failure} = [($export->failure)[1,2]] if $export->is_failed;
+        $obs{reason} = $conn->disconnect_reason;
         $obs{done} = 1;
     };
 
@@ -143,8 +140,8 @@ subtest 'a body that starts after the client left stops at its first send' => su
 
     $loop->later(sub { $gate->done });
     ok(pump_until(sub { $obs{done} }, 30), 'the application finished');
-    is($obs{export_cancelled}, 1, 'the body was cancelled, not run to its end')
-        or diag "sent=$obs{sent} of 20000";
+    is($obs{failure}, ['pagi.disconnected', $obs{reason}], 'failure propagated at await');
+    ok(!$obs{ready_in_call}, 'send yielded');
     is($obs{sent_after_leave}, 1, 'it made one send, which did not settle at once');
 
     stop_server($server);
@@ -181,8 +178,10 @@ for my $type (sort keys %SCOPE) {
             $obs{started} = 1;
             await $gate;   # a slow query, during which the client gives up
             my $export = export_body($send, $conn, \%obs, $kind->{chunk});
-            await Future->wait_any($export, $conn->disconnect_future);
-            $obs{export_cancelled} = $export->is_cancelled ? 1 : 0;
+            $obs{ready_in_call} = $export->is_ready;
+            await Future->wait_all($export);
+            $obs{failure} = [($export->failure)[1,2]] if $export->is_failed;
+            $obs{reason} = $conn->disconnect_reason;
             $obs{done} = 1;
         };
 
@@ -195,8 +194,8 @@ for my $type (sort keys %SCOPE) {
 
         $loop->later(sub { $gate->done });
         ok(pump_until(sub { $obs{done} }, 30), 'the application finished');
-        is($obs{export_cancelled}, 1, 'the body was cancelled, not run to its end')
-            or diag "sent=$obs{sent} of 20000";
+        is($obs{failure}, ['pagi.disconnected', $obs{reason}], 'failure propagated at await');
+        ok(!$obs{ready_in_call}, 'send yielded');
         is($obs{sent_after_leave}, 1, 'it made one send, which did not settle at once');
 
         stop_server($server);

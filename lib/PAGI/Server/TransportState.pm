@@ -6,6 +6,7 @@ use warnings;
 our $VERSION = '0.003000';
 
 use Scalar::Util qw(weaken);
+use PAGI::Server::_Registration ();
 
 =head1 NAME
 
@@ -18,7 +19,7 @@ PAGI::Server::TransportState - Outbound flow-control introspection for a connect
         measure   => sub { $conn->_get_write_buffer_size },
         high      => sub { $conn->{write_high_watermark} },
         low       => sub { $conn->{write_low_watermark} },
-        arm_drain => sub { my $fire = shift; $conn->_wait_for_drain->on_ready($fire) },
+        arm_drain => sub { my $fire = shift; ... },  # only on a real drain
     );
 
     # Read by the application via the scope:
@@ -98,8 +99,8 @@ sub new {
         # Backpressure callbacks + hysteresis state. _above_high is true once
         # the buffer has crossed the high mark and not yet drained below the low
         # mark, so on_high_water is edge-triggered (fires once per cycle).
-        _high_water_callbacks => [],
-        _drain_callbacks      => [],
+        _high_water_callbacks => {},
+        _drain_callbacks      => {},
         _above_high           => 0,
     }, $class;
 
@@ -110,11 +111,14 @@ sub new {
 
     my $pending = $transport->buffered_amount;
 
-Returns the number of bytes the server has accepted for the client and not yet
-written to the network, as an integer: the bytes in the send buffer, plus the
-payloads of sends still waiting their turn (L<PAGI::Spec::Www> 0.7, "Sends Are
-Sequential"). C<0> when everything has been written (or once the underlying
-connection has gone away). A synchronous, non-blocking, non-destructive read.
+Returns the current buffered byte count, including payloads of sends
+waiting their turn. On HTTP/2 it measures this stream's backlog. Bytes
+already handed to the shared connection have left that queue. See
+L<PAGI::Spec::Www/"Sends Are Sequential">.
+
+The count can fall to zero when the connection goes away. To learn
+whether a write succeeded, await its send Future. Neither the count
+nor a successful send tells you what the client received.
 
 =cut
 
@@ -129,10 +133,9 @@ sub buffered_amount {
 
     my $ceiling = $transport->high_water_mark;
 
-Returns the buffered-byte threshold at or above which the server applies
-backpressure (a C<$send> that would exceed it blocks until the buffer drains),
-or C<undef> if unavailable. Applications use it to threshold relative to the
-ceiling rather than hard-coding a byte count.
+Returns the threshold at which the server applies backpressure, or
+C<undef> if unavailable. A send waiting for the buffer to drain can
+fail with C<pagi.disconnected> if the scope ends abnormally.
 
 =cut
 
@@ -157,6 +160,23 @@ sub low_water_mark {
     return ref $low eq 'CODE' ? $low->() : $low;
 }
 
+=head2 Callback registrations
+
+C<on_high_water> and C<on_drain> each return a registration. Ignore
+both return values for a source that lasts for the whole stream. If you
+switch feeds, remove both callbacks before releasing the old feed.
+
+    my $high  = $transport->on_high_water(sub { $feed->pause });
+    my $drain = $transport->on_drain(sub { $feed->resume });
+
+    # Later, before switching feeds
+    $high->remove;
+    $drain->remove;
+
+C<remove> is synchronous and safe to repeat. It prevents future calls
+to this registration, even during delivery. It leaves a running callback
+alone and does not pause or resume the source.
+
 =head2 on_high_water
 
     $transport->on_high_water(sub { $source->pause });
@@ -165,26 +185,27 @@ Registers a callback invoked when L</buffered_amount> reaches or exceeds
 L</high_water_mark> (backpressure engaged). Edge-triggered: it fires once when
 it crosses up, and not again until it has drained below the low mark and
 crossed up again. If the buffer is already at or above the mark when
-the callback is registered, it is invoked immediately. Multiple callbacks may be
-registered; they are invoked in registration order with no arguments. Returns
-the handle for chaining.
+the callback is registered, it is invoked immediately. Callbacks run in
+registration order with no arguments. See L</Callback registrations>.
 
 =cut
 
 sub on_high_water {
     my ($self, $cb) = @_;
-    push @{$self->{_high_water_callbacks}}, $cb;
+    my $registration = PAGI::Server::_Registration->new(
+        $self->{_high_water_callbacks}, ++$self->{_serial}, $cb,
+    );
 
     if ($self->{_above_high}) {
         # Already in the high state: this late registrant fires now.
-        $self->_fire([$cb]);
+        $self->_invoke($cb);
     }
     else {
         # May already be above the mark but not yet detected (no send since).
         $self->_check_watermarks;
     }
 
-    return $self;
+    return $registration;
 }
 
 =head2 on_drain
@@ -195,16 +216,21 @@ Registers a callback invoked when L</buffered_amount> -- sends still waiting
 their turn included -- falls back below L</low_water_mark> after having reached
 the high mark (backpressure released). It is not invoked merely because it is
 below the low mark when registered -- only on an actual high-then-low
-transition. Multiple callbacks may
-be registered; they are invoked in registration order with no arguments. Returns
-the handle for chaining.
+transition. Callbacks run in registration order with no arguments.
+See L</Callback registrations>.
+
+Teardown alone never fires C<on_drain>. If a paused feed can wait
+indefinitely, use C<on_end> on the scope's L<PAGI::Server::ConnectionState>
+to wake that subscription. Await any outstanding send and the subscription's
+cleanup in the handler.
 
 =cut
 
 sub on_drain {
     my ($self, $cb) = @_;
-    push @{$self->{_drain_callbacks}}, $cb;
-    return $self;
+    return PAGI::Server::_Registration->new(
+        $self->{_drain_callbacks}, ++$self->{_serial}, $cb,
+    );
 }
 
 =head2 _check_watermarks
@@ -243,14 +269,21 @@ sub _check_watermarks {
     return;
 }
 
-# Invoke a list of callbacks in order, isolating exceptions.
+# Keep active listeners for later cycles. Look up each one at its turn
+# so removal during delivery takes effect immediately.
 sub _fire {
-    my ($self, $cbs) = @_;
-    for my $cb (@$cbs) {
-        next if eval { $cb->(); 1 };
-        chomp(my $error = $@);
-        $self->_log(error => "transport callback error: $error");
+    my ($self, $callbacks) = @_;
+    for my $id (sort { $a <=> $b } keys %$callbacks) {
+        my $cb = $callbacks->{$id} or next;
+        $self->_invoke($cb);
     }
+}
+
+sub _invoke {
+    my ($self, $cb) = @_;
+    return if eval { $cb->(); 1 };
+    chomp(my $error = $@);
+    $self->_log(error => "transport callback error: $error");
 }
 
 # Report through the log the server injected; a handle built without one
@@ -273,7 +306,7 @@ __END__
 
 L<PAGI::Spec::Www> - "Transport Flow Control" specification
 
-L<PAGI::Server::ConnectionState> - HTTP disconnect-state introspection (sibling handle)
+L<PAGI::Server::ConnectionState> - Observe the end of this scope
 
 L<PAGI::Server::Connection> - Per-connection state machine (internal)
 

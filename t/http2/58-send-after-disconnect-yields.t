@@ -17,16 +17,9 @@ BEGIN {
         or plan(skip_all => 'HTTP/2 not available (Net::HTTP2::nghttp2 0.014+ required)');
 }
 
-# PAGI::Spec "Send Completion Contract", over HTTP/2: a send issued after
-# an abnormal end does no work and resolves successfully, but from the event
-# loop, never within the call to $send. Its Future settles after the scope's
-# terminal notifications, which were queued on the loop first.
-#
-# What that buys: a body whose only waits are sends, raced against
-# disconnect_future, stops once the client leaves, whether it resets the
-# stream or drops the whole connection. Were each such send done at once,
-# the body would never return to the loop, the news could not be delivered,
-# and it would run to its end.
+# A send-only producer must stop at its first interrupted send. A send
+# issued after the scope ends must fail on a later loop turn, even after
+# the entire connection has gone away.
 #
 # The HTTP/1.1 twin is t/94-send-after-disconnect-yields.t.
 
@@ -133,13 +126,32 @@ sub export_body {
     return async sub {
         for my $n (1 .. 20_000) {
             $obs->{sent}++;
-            $obs->{sent_after_leave}++ if defined $conn->disconnect_reason;
-            await $send->({ %$chunk });
+            my $late = defined $conn->disconnect_reason;
+            $obs->{sent_after_leave}++ if $late;
+            my $write = $obs->{last_send} = $send->({ %$chunk });
+            $obs->{late_ready} = $write->is_ready ? 1 : 0 if $late;
+            await $write;
         }
     }->();
 }
 
-subtest 'a send-only body raced against disconnect_future stops when the client resets the stream' => sub {
+async sub join_export {
+    my ($export, $obs) = @_;
+    await Future->wait_all($export);
+    $obs->{failure} = [($export->failure)[1,2]] if $export->is_failed;
+    $obs->{done} = 1;
+}
+
+sub check_export {
+    my ($obs) = @_;
+    my $write = $obs->{last_send};
+    my $failure = ['pagi.disconnected', 'client_closed'];
+    is($write && $write->is_failed ? [($write->failure)[1,2]] : undef,
+        $failure, 'the affected send failed with client_closed');
+    is($obs->{failure}, $failure, 'the failure propagated through the export');
+}
+
+subtest 'a send-only body stops at the pending send when the client resets the stream' => sub {
     my %obs = (sent => 0, sent_after_leave => 0);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -148,9 +160,7 @@ subtest 'a send-only body raced against disconnect_future stops when the client 
         await $send->({ type => 'http.response.start', status => 200,
             headers => [['content-type', 'text/plain']] });
         my $export = export_body($send, $conn, \%obs);
-        await Future->wait_any($export, $conn->disconnect_future);
-        $obs{export_cancelled} = $export->is_cancelled ? 1 : 0;
-        $obs{done} = 1;
+        await join_export($export, \%obs);
     };
 
     my ($client_sock, $server, $h2conn) = create_h2_connection($app);
@@ -164,13 +174,12 @@ subtest 'a send-only body raced against disconnect_future stops when the client 
         return $obs{sent} > 0 && time - $since > 0.5;
     }, 15);
     ok($parked, 'the body is parked on the exhausted window') or diag "sent=$obs{sent}";
+    ok($obs{last_send} && !$obs{last_send}->is_ready, 'the affected send is still pending');
     reset_stream($client, $client_sock, $stream_id);
 
     ok(pump_until(sub { $obs{done} }, 30), 'the application finished');
-    is($obs{export_cancelled}, 1, 'the body was cancelled, not run to its end')
-        or diag "sent=$obs{sent} of 20000";
-    cmp_ok($obs{sent_after_leave}, '<=', 1, 'at most one send after the client left')
-        or diag "sent_after_leave=$obs{sent_after_leave}";
+    check_export(\%obs);
+    is($obs{sent_after_leave}, 0, 'the producer attempted no further sends');
 
     stop_server($server);
 };
@@ -191,9 +200,7 @@ for my $leave (['resets the stream', \&reset_stream], ['drops the connection', s
             $obs{started} = 1;
             await $gate;   # a slow query, during which the client gives up
             my $export = export_body($send, $conn, \%obs);
-            await Future->wait_any($export, $conn->disconnect_future);
-            $obs{export_cancelled} = $export->is_cancelled ? 1 : 0;
-            $obs{done} = 1;
+            await join_export($export, \%obs);
         };
 
         my ($client_sock, $server, $h2conn) = create_h2_connection($app);
@@ -205,9 +212,9 @@ for my $leave (['resets the stream', \&reset_stream], ['drops the connection', s
 
         $loop->later(sub { $gate->done });
         ok(pump_until(sub { $obs{done} }, 30), 'the application finished');
-        is($obs{export_cancelled}, 1, 'the body was cancelled, not run to its end')
-            or diag "sent=$obs{sent} of 20000";
-        is($obs{sent_after_leave}, 1, 'it made one send, which did not settle at once');
+        check_export(\%obs);
+        is($obs{sent_after_leave}, 1, 'the producer stopped at its first send');
+        is($obs{late_ready}, 0, 'the late send yielded before failing');
 
         stop_server($server);
     };
@@ -245,9 +252,7 @@ for my $type (sort keys %SCOPE) {
                 $obs{started} = 1;
                 await $gate;   # a slow query, during which the client gives up
                 my $export = export_body($send, $conn, \%obs, $kind->{chunk});
-                await Future->wait_any($export, $conn->disconnect_future);
-                $obs{export_cancelled} = $export->is_cancelled ? 1 : 0;
-                $obs{done} = 1;
+                await join_export($export, \%obs);
             };
 
             my ($client_sock, $server, $h2conn) = create_h2_connection($app);
@@ -259,16 +264,16 @@ for my $type (sort keys %SCOPE) {
 
             $loop->later(sub { $gate->done });
             ok(pump_until(sub { $obs{done} }, 30), 'the application finished');
-            is($obs{export_cancelled}, 1, 'the body was cancelled, not run to its end')
-                or diag "sent=$obs{sent} of 20000";
-            is($obs{sent_after_leave}, 1, 'it made one send, which did not settle at once');
+            check_export(\%obs);
+            is($obs{sent_after_leave}, 1, 'the producer stopped at its first send');
+            is($obs{late_ready}, 0, 'the late send yielded before failing');
 
             stop_server($server);
         };
     }
 }
 
-# A clean end is no different: once a WebSocket's closing handshake, begun
+# Once a WebSocket's closing handshake, begun
 # by the client (its Close with END_STREAM), has completed and the stream
 # has closed, a send settles from the loop too, and a body raced against
 # end_future stops at its first.

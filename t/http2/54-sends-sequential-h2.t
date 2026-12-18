@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use Time::HiRes qw(time);
 use FindBin;
@@ -16,7 +17,7 @@ BEGIN {
         or plan(skip_all => 'HTTP/2 not available (Net::HTTP2::nghttp2 0.014+ required)');
 }
 
-# PAGI::Spec::Www 0.7 "Sends Are Sequential" over HTTP/2 (h2c): an
+# PAGI::Spec::Www "Sends Are Sequential" over HTTP/2 (h2c): an
 # application may issue a send while an earlier one still waits on its
 # stream's backpressure; the server processes the stream's sends in the
 # order they were called. The client here reads only when the test pumps
@@ -244,29 +245,61 @@ subtest 'a cancelled send does not hold up the sends behind it' => sub {
     finish($h);
 };
 
-subtest 'a stream reset while sends are queued: they and later sends settle quietly' => sub {
+subtest 'a reset fails queued and late sends and preserves earlier successes' => sub {
     my (%seen, @after);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         die "unsupported\n" unless $scope->{type} eq 'http';
         await $send->({ type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
         my @queued = map { $send->({ type => 'http.response.body', body => 'q' x 60_000, more => 1 }) } 1 .. 30;
-        $seen{pending} = grep { !$_->is_ready } @queued;
-        my $e = await $receive->();
-        $e = await $receive->() while $e->{type} eq 'http.request';
-        $seen{event} = $e->{type};
+        $seen{queued} = \@queued;
+        await $receive->();       # GET with no request body
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $seen{failure} = [($read->failure)[1,2]] if $read->is_failed;
         push @after, $send->({ type => 'http.response.body', body => 'AFTER-RESET', more => 1 }) for 1 .. 3;
+        $seen{late_ready} = grep { $_->is_ready } @after;
         await Future->wait_all(@queued, @after);
-        $seen{failed} = grep { $_->is_failed } @queued, @after;
+        $seen{settled} = 1;
     };
     my $h = h2_client(open_h2c($app));
     request($h);
-    ok(pump_until($h, 0, sub { $seen{pending} }, 5), 'sends were queued');
+    ok(pump_until($h, 0, sub { $seen{queued} }, 5), 'sends were queued');
+    my @queued = @{ $seen{queued} // [] };
+    my @pending = grep { !$_->is_ready } @queued;
+    my @done = grep { $_->is_done } @queued;
+    ok(scalar @pending, scalar(@pending) . ' sends pending before reset');
+    is(scalar(@done) + @pending, 30, 'each send was successful or pending');
     $h->{client}->submit_rst_stream(1, 8);    # CANCEL
-    ok(pump_until($h, 65536, sub { exists $seen{failed} }), 'every send settled');
-    ok($seen{pending} > 0, "$seen{pending} sends were queued when the client reset the stream");
-    is($seen{event}, 'http.disconnect', 'the application saw the disconnect');
-    is($seen{failed}, 0, 'none of them failed');
+    ok(pump_until($h, 65536, sub { $seen{settled} }), 'every send settled');
+    my $failure = ['pagi.disconnected', 'client_closed'];
+    is($seen{failure}, $failure, 'the parked receive failed on reset');
+    is($seen{late_ready}, 0, 'all late sends yielded');
+    is([map { $_->is_failed ? [($_->failure)[1,2]] : undef } @pending, @after],
+        [($failure) x (@pending + 3)], 'every pending and late send failed on reset');
+    is(scalar(grep { $_->is_done } @done), scalar @done, 'earlier successes stayed successful');
+    finish($h);
+};
+
+subtest 'a reset releases a blocked SSE send without queuing its event' => sub {
+    my $blocked;
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        await $send->({ type => 'sse.start' });
+        await $send->({ type => 'sse.send', data => 'x' x 1_000_000 });
+        $blocked = $send->({ type => 'sse.send', data => 'AFTER-RESET' });
+        await Future->wait_all($blocked);
+    };
+    my $h = h2_client(open_h2c($app));
+    request($h, accept => 'text/event-stream');
+    ok $blocked && !$blocked->is_ready, 'second event is waiting for drain';
+    my $stream = $h->{conn}{h2_streams}{1};
+    $h->{client}->submit_rst_stream(1, 8);
+    ok pump_until($h, 0, sub { $blocked && $blocked->is_ready }, 5), 'send settled';
+    is [$blocked && $blocked->is_failed ? ($blocked->failure)[1,2] : ()],
+        ['pagi.disconnected', 'client_closed'], 'send failed on reset';
+    unlike join('', @{$stream->{send_queue}}), qr/AFTER-RESET/,
+        'the second event never entered the closed stream queue';
     finish($h);
 };
 

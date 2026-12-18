@@ -104,6 +104,7 @@ sub access {
         query      => text($info->{query} // ''),
         protocol   => 'HTTP/' . ($info->{http_version} // '1.1'),
         status     => (defined $status && $status =~ /\A\d+\z/ ? 0 + $status : undef),
+        (defined $info->{disconnect_reason} ? (disconnect_reason => $info->{disconnect_reason}) : ()),
         size       => 0 + ($info->{size} // 0),
         duration   => 0 + ($info->{duration} // 0),
         referer    => text($header{referer}),

@@ -4,6 +4,10 @@ use Test2::V0;
 use IO::Async::Loop;
 use Net::Async::HTTP;
 use Future::AsyncAwait;
+use FindBin;
+use IO::Socket::INET;
+use Future;
+use Time::HiRes qw(time);
 
 use PAGI::Server;
 
@@ -215,111 +219,79 @@ subtest 'Streaming with trailers - body content correct' => sub {
     $loop->remove($server);
 };
 
-# Test 5: Client disconnect detection
-subtest 'Client disconnect stops streaming app' => sub {
-    my $disconnect_detected = 0;
-    my $chunks_sent = 0;
-
-    my $slow_streaming_app = async sub  {
-        my ($scope, $receive, $send) = @_;
-        die "Unsupported: $scope->{type}" if $scope->{type} ne 'http';
-
-        my $loop = IO::Async::Loop->new;
-
-        # Drain request body
-        while (1) {
-            my $event = await $receive->();
-            last if $event->{type} ne 'http.request';
-            last unless $event->{more};
+# Run the example on a socket. A controlled timer lets the client leave
+# between writes without depending on how fast the loop processes its EOF.
+subtest 'streaming example awaits the first affected send' => sub {
+    plan skip_all => 'the example uses Perl 5.40' if $] < 5.040;
+    plan skip_all => 'the example uses Future::IO' unless eval { require Future::IO; 1 };
+    my $example = do "$FindBin::Bin/../examples/02-streaming-response/app.pl" or die $@ || $!;
+    for my $leave (0, 1) {
+        my $pause = $leave ? Future->new : Future->done;
+        no warnings qw(redefine once);
+        local *Future::IO::sleep = sub { $pause };
+        my (@events, @warnings, $run, $late, $deferred, $state);
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $record = sub {
+            my ($scope, $receive, $send) = @_;
+            $state = $scope->{'pagi.connection'};
+            return $run = $example->($scope, $receive, sub {
+                my ($event) = @_;
+                push @events, $event;
+                my $sent = $send->($event);
+                if ($state->disconnect_reason) {
+                    $late = $sent;
+                    $deferred = !$sent->is_ready;
+                }
+                return $sent;
+            });
+        };
+        my $server = PAGI::Server->new(
+            app => $record, host => '127.0.0.1', port => 0, quiet => 1, access_log => undef,
+        );
+        $loop->add($server);
+        $server->listen->get;
+        my $sock = IO::Socket::INET->new(
+            PeerAddr => '127.0.0.1', PeerPort => $server->port, Proto => 'tcp', Timeout => 5,
+        ) or die "connect: $!";
+        print $sock "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        $sock->blocking(0);
+        my $wire = '';
+        my $target = $leave ? qr/Chunk 1/ : qr/x-stream-complete: 1/i;
+        my $deadline = time + 3;
+        while ($wire !~ $target && time < $deadline) {
+            $loop->loop_once(.01);
+            my $n = sysread($sock, my $buf, 4096);
+            $wire .= $buf if $n;
         }
+        like($wire, qr/HTTP\/1\.1 200/, 'the response started');
+        like($wire, $target, 'the client received the expected bytes');
+        close $sock;
 
-        await $send->({
-            type    => 'http.response.start',
-            status  => 200,
-            headers => [['content-type', 'text/plain']],
-        });
-
-        # Start watching for disconnect
-        my $disconnect_future = $receive->();
-
-        for my $i (1..5) {
-            # Check if client disconnected
-            if ($disconnect_future->is_ready) {
-                $disconnect_detected = 1;
-                last;
-            }
-
-            $chunks_sent++;
-            await $send->({ type => 'http.response.body', body => "Chunk $i\n", more => ($i < 5) ? 1 : 0 });
-
-            # Wait between chunks (allows disconnect to be detected)
-            if ($i < 5 && $loop) {
-                await $loop->delay_future(after => 0.2);
-            }
+        if ($leave) {
+            $deadline = time + 3;
+            $loop->loop_once(.01) until @warnings || time >= $deadline;
+            is($state->disconnect_reason, 'client_closed', 'the server recorded the departure');
+            like($warnings[0], qr/Client left early: client_closed/, 'the example reported it during the pause');
+            ok(!$pause->is_ready && !$run->is_ready, 'the handler still owns its timer');
+            $pause->done;
+            ok($late && $deferred, 'the next write returned a pending Future');
+            $deadline = time + 3;
+            $loop->loop_once(.01) until $run->is_ready || time >= $deadline;
+            ok($run->is_failed, 'the interrupted write failed the application');
+            is([($run->failure)[1,2]], ['pagi.disconnected', 'client_closed'], 'the failure reached the caller')
+                if $run->is_failed;
+            is([map { $_->{body} // $_->{type} } @events],
+                ['http.response.start', "Chunk 1\n", "Chunk 2\n"], 'no third chunk or trailers');
+        } else {
+            ok($run->is_done, 'the full stream completed');
+            is([map { $_->{more} } grep { $_->{type} eq 'http.response.body' } @events],
+                [1, 1, 0], 'the last data chunk ends the body');
+            is($events[-1]{type}, 'http.response.trailers', 'the trailer follows the final data');
+            is(\@warnings, [], 'the complete response is quiet');
         }
-    };
-
-    my $server = PAGI::Server->new(
-        app   => $slow_streaming_app,
-        host  => '127.0.0.1',
-        port  => 0,
-        quiet => 1,
-    );
-
-    $loop->add($server);
-    $server->listen->get;
-
-    my $port = $server->port;
-
-    # Use raw socket connection so we can disconnect mid-stream
-    require IO::Socket::INET;
-    my $sock = IO::Socket::INET->new(
-        PeerHost => '127.0.0.1',
-        PeerPort => $port,
-        Proto    => 'tcp',
-        Timeout  => 5,
-    );
-
-    ok($sock, 'Connected to server');
-
-    # Send HTTP request
-    print $sock "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-
-    # Read just the headers and first chunk
-    my $data = '';
-    $sock->blocking(0);
-
-    # Give server time to start streaming
-    my $timeout = time + 2;
-    while (time < $timeout) {
-        $loop->loop_once(0.1);
-        my $buf;
-        my $n = $sock->sysread($buf, 4096);
-        if (defined $n && $n > 0) {
-            $data .= $buf;
-            # Once we have some body data, disconnect
-            if ($data =~ /Chunk 1/) {
-                last;
-            }
-        }
+        $server->shutdown->get;
+        $loop->remove($server);
     }
-
-    like($data, qr/HTTP\/1\.1 200/, 'Received HTTP response');
-    like($data, qr/Chunk 1/, 'Received first chunk');
-
-    # Close connection abruptly
-    close($sock);
-
-    # Give server time to detect disconnect and finish
-    $loop->loop_once(0.5);
-
-    # The app should have detected disconnect before sending all 5 chunks
-    # Note: Due to timing, the app may or may not have detected the disconnect
-    # depending on how fast the TCP close propagates. We'll verify the mechanism works.
-    ok($chunks_sent >= 1, "Sent at least 1 chunk (sent $chunks_sent)");
-
-    $server->shutdown->get;
-    $loop->remove($server);
 };
 
 # A response body is either inline events or one opaque event, never both

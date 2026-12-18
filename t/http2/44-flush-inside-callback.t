@@ -206,7 +206,7 @@ sub submit_closed_request {
 
 my %HOLD;      # path => that scope's send() closure
 my %REACHED;   # path => how far that scope's application got
-my %WOKE;      # path => the event that resumed that scope
+my %WOKE;      # path => the failure or event that resumed the scope
 my %FAILED;    # path => why that scope's send failed, if it did
 my $GATE;      # released once the woken application has had its turn
 
@@ -229,8 +229,9 @@ my $parked_app = async sub {
     my ($receive, $send, $path, $sibling, $bytes) = @_;
     $HOLD{$path}    = $send;
     $REACHED{$path} = 'parked';
-    my $ev = await $receive->();
-    $WOKE{$path}    = $ev->{type};
+    my $read = $receive->();
+    await Future->wait_all($read);
+    $WOKE{$path} = $read->is_failed ? [($read->failure)[1,2]] : $read->get;
     $REACHED{$path} = 'woken';
     # The send that used to croak: a flush reached from inside a session call.
     # Its outcome is recorded rather than thrown, so a failure is asserted as
@@ -289,7 +290,7 @@ subtest 'a receive woken inside the session read flushes after the read returns'
     $client_sock->syswrite($out) if length($out);
     exchange_frames($client, $client_sock, 20);
 
-    is($WOKE{'/parked'}, 'http.disconnect', 'the reset woke it with the scope\'s ending');
+    is($WOKE{'/parked'}, ['pagi.disconnected', 'client_closed'], 'the reset failed the receive');
     is($FAILED{'/parked'}, undef, 'the send on the sibling stream did not fail')
         or diag($FAILED{'/parked'});
     is($REACHED{'/parked'}, 'sent',
@@ -360,7 +361,7 @@ subtest 'a receive woken inside the session write flushes after the write return
     $ANSWER->done;                      # the sibling now answers that scope
     exchange_frames($client, $client_sock, 20);
 
-    is($WOKE{'/parked'}, 'http.disconnect', 'the stream closing woke it with the scope\'s ending');
+    is($WOKE{'/parked'}, { type => 'http.disconnect' }, 'the early response woke the receive cleanly');
     is($FAILED{'/parked'}, undef, 'the send on the sibling stream did not fail')
         or diag($FAILED{'/parked'});
     is($REACHED{'/parked'}, 'sent',

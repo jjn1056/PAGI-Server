@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -314,7 +315,8 @@ subtest 'sse stream: abort resets with CANCEL instead of ending the stream' => s
             await $abort_gate;
             my $parked = $receive->();               # parked before the abort
             $c->abort('cut');
-            $r{abort_event}  = await $parked;
+            await Future->wait_all($parked);
+            $r{failure} = [($parked->failure)[1,2]] if $parked->is_failed;
             $r{abort_reason} = $c->disconnect_reason;
             $r{abort_detail} = $c->disconnect_detail;
             $r{abort_done}   = 1;
@@ -349,8 +351,7 @@ subtest 'sse stream: abort resets with CANCEL instead of ending the stream' => s
         'the aborted stream was reset with CANCEL: it did not end with END_STREAM');
     is($r{abort_reason}, 'app_abort', 'its object reports app_abort');
     is($r{abort_detail}, 'cut', 'with the application detail');
-    is($r{abort_event}{type}, 'sse.disconnect', 'the parked receive got sse.disconnect');
-    is($r{abort_event}{reason}, 'app_abort', 'the event reason agrees with the object');
+    is($r{failure}, ['pagi.disconnected', $r{abort_reason}], 'the parked receive failed with app_abort');
     like($data{$asid}, qr/data: abort-1/, 'only the event it had already sent reached the client');
     is($r{sib_conn}->is_connected, 1, 'the sibling scope is still connected');
     is($r{sib_conn}->disconnect_reason, undef, 'and carries no disconnect reason');

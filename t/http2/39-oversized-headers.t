@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -304,14 +305,21 @@ subtest 'oversized request headers followed by a trailer block: no crash, no sec
 # ============================================================
 subtest 'oversized TRAILER block still resets the stream (unchanged behavior)' => sub {
     my $invocations = 0;
+    my ($failure, $reason, $read);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         $invocations++;
-        my $e = await $receive->();
-        # Body never completes (trailer overflow tears the stream down
-        # before END_STREAM), so this receive() simply hangs until the
-        # stream is reset out from under it; nothing to assert here beyond
-        # having been invoked once.
+        # HTTP can deliver a partial body before the trailer block arrives.
+        while (1) {
+            $read = $receive->();
+            await Future->wait_all($read);
+            if ($read->is_failed) {
+                $failure = [($read->failure)[1,2]];
+                $reason = $scope->{'pagi.connection'}->disconnect_reason;
+                return;
+            }
+            last unless $read->get->{more};
+        }
     };
 
     my ($conn, %closed, @frames);
@@ -352,6 +360,8 @@ subtest 'oversized TRAILER block still resets the stream (unchanged behavior)' =
 
     is( $invocations, 1, 'the normal-sized request dispatched before the oversized trailer arrived' );
 
+    ok($read && !$read->is_ready, 'the app is still waiting for the end of the body');
+
     # Several trailer fields whose combined RFC 7541 accounting (each
     # value kept under 128 bytes so the literal-string HPACK length prefix
     # here -- a single byte, no continuation -- stays correct) pushes well
@@ -366,6 +376,8 @@ subtest 'oversized TRAILER block still resets the stream (unchanged behavior)' =
     $stream_io->close_now;
     $loop->remove($server);
 
+    ok(defined $reason, 'the stream recorded the trailer overflow');
+    is($failure, ['pagi.disconnected', $reason], 'overflow failed the pending read with the recorded reason');
     ok( (grep { $_->{type} == 3 } @frames),   # RFC 9113 section 6.4: RST_STREAM = 0x3
         'client observes an RST_STREAM for the oversized trailer block (unchanged behavior)' );
     ok( !(grep { $_->{type} == 1 } @frames),  # RFC 9113 section 6.2: HEADERS = 0x1

@@ -16,19 +16,18 @@ BEGIN {
 }
 
 # ============================================================
-# Test: RST_STREAM settles pending I/O (spec 0.5 / Www 0.4)
+# Test: RST_STREAM settles pending I/O (Core 0.7 / WWW 0.8)
 # ============================================================
 # The spec maps RST_STREAM to the standard abnormal-disconnect transition
 # for that stream's scope. Pinned here, end-to-end over a real nghttp2
 # client session:
 # 1. A send Future parked on the stream (flow-control window exhausted, no
-#    client WINDOW_UPDATEs) settles by RESOLVING when the client resets the
-#    stream -- never fails, never hangs.
+#    client WINDOW_UPDATEs) fails when the client resets the stream.
 # 2. The resumed coroutine observes is_connected() false with the reason
 #    set, and on_disconnect fired outside the application send call frame.
 # 3. The application Future is NOT cancelled: post-disconnect cleanup that
 #    must be resumed by the event loop still runs to completion.
-# 4. A receive Future pending at RST_STREAM resolves with http.disconnect.
+# 4. A receive Future pending at RST_STREAM fails with the same reason.
 #
 # h1/WebSocket/SSE settlement coverage lives in
 # t/61-pending-io-at-disconnect.t.
@@ -190,12 +189,9 @@ subtest 'RST_STREAM settles a parked send; cleanup still runs' => sub {
             my $f = $send->({ type => 'http.response.body', body => $chunk, more => 1 });
             $in_send_frame = 0;
             my $ok = eval { await $f; 1 };
+            $obs{completed}++ if $ok;
             unless ($ok) {
-                $obs{send_failed} = "$@";
-                last;
-            }
-            $obs{completed}++;
-            if (!$conn->is_connected && !$obs{resumed}) {
+                $obs{failure} = [($f->failure)[1,2]];
                 $obs{resumed} = {
                     connected => $conn->is_connected ? 1 : 0,
                     reason    => $conn->disconnect_reason,
@@ -245,8 +241,7 @@ subtest 'RST_STREAM settles a parked send; cleanup still runs' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after RST_STREAM (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{failure}, ['pagi.disconnected', $obs{resumed}{reason}], 'parked send failed with the scope reason');
     ok($obs{resumed}, 'application resumed from the parked send and observed disconnect');
     is($obs{resumed}{connected}, 0, 'resumed coroutine sees is_connected false');
     is($obs{resumed}{reason}, 'client_closed', 'RST_STREAM reports client_closed');
@@ -261,10 +256,10 @@ subtest 'RST_STREAM settles a parked send; cleanup still runs' => sub {
 };
 
 # ============================================================
-# RST_STREAM resolves a pending receive with http.disconnect
+# RST_STREAM fails a pending receive
 # ============================================================
 
-subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
+subtest 'RST_STREAM fails a pending receive' => sub {
     my %obs;
 
     my $app = async sub {
@@ -280,8 +275,10 @@ subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
         }
         $obs{request_drained} = 1;
 
-        my $next = await $receive->();
-        $obs{next_type}     = $next->{type};
+        my ($first, $next) = ($receive->(), $receive->());
+        $first->on_fail(sub { die "receive observer died\n" });
+        await Future->wait_all($next);
+        $obs{failure} = [($next->failure)[1,2]] if $next->is_failed;
         $obs{app_completed} = 1;
         return;
     };
@@ -307,7 +304,7 @@ subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after RST_STREAM (pending receive did not hang)');
-    is($obs{next_type}, 'http.disconnect', 'pending receive resolved with http.disconnect');
+    is($obs{failure}, ['pagi.disconnected', 'client_closed'], 'pending receive reports the reset');
 
     $server->shutdown->get;
     eval { $loop->remove($server) };
@@ -328,7 +325,7 @@ subtest 'RST_STREAM resolves a pending receive with http.disconnect' => sub {
 # One connection, one sse stream and one websocket stream, both parked on
 # receive, then the connection dies with a read error.
 
-subtest 'connection-level teardown: sse and websocket events agree with their objects' => sub {
+subtest 'connection-level teardown: SSE failure and WebSocket event agree with their scopes' => sub {
     my %obs;
 
     my $app = async sub {
@@ -346,7 +343,9 @@ subtest 'connection-level teardown: sse and websocket events agree with their ob
         }
         $obs{"${kind}_started"} = 1;
 
-        my $ev = await $receive->();                 # parks until the connection dies
+        my $read = $receive->();
+        await Future->wait_all($read);
+        my $ev = $read->is_failed ? [($read->failure)[1,2]] : $read->get;
         $obs{"${kind}_event"}  = $ev;
         # State Transition Order: steps 1-4 precede step 5, so reading the
         # object here is race-free by construction.
@@ -379,9 +378,7 @@ subtest 'connection-level teardown: sse and websocket events agree with their ob
     ok(pump_until(sub { $obs{sse_done} && $obs{websocket_done} }, 10),
         'both parked receives settled');
 
-    is($obs{sse_event}{type}, 'sse.disconnect', 'sse scope got sse.disconnect');
-    is($obs{sse_event}{reason}, $obs{sse_reason},
-        'sse event reason equals the object disconnect_reason');
+    is($obs{sse_event}, ['pagi.disconnected', $obs{sse_reason}], 'SSE failure carries the recorded reason');
     isnt($obs{sse_reason}, 'client_closed',
         'and it is the real teardown reason, not the client_closed default');
 
@@ -392,6 +389,94 @@ subtest 'connection-level teardown: sse and websocket events agree with their ob
     isnt($obs{websocket_reason}, 'client_closed',
         'and it is the real teardown reason, not the client_closed default');
 
+    $server->shutdown->get;
+    eval { $loop->remove($server) };
+};
+
+# NO_ERROR is also a valid peer reset. Neither reset code lets a send
+# awakened by teardown append data, even while the stream entry survives.
+for my $more (0, 1) {
+    for my $code (0, 8) {
+        subtest "peer reset $code during a blocked send with more=$more" => sub {
+            my ($state, $blocked, $returned, $sibling, %status, @log);
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                if ($scope->{path} eq '/other') {
+                    await $send->({ type => 'http.response.start', status => 204, headers => [] });
+                    await $send->({ type => 'http.response.body', body => '' });
+                    return;
+                }
+                $state = $scope->{'pagi.connection'};
+                await $send->({ type => 'http.response.start', status => 200, headers => [] });
+                await $send->({ type => 'http.response.body', body => ('a' x 131072), more => 1 });
+                $blocked = $send->({ type => 'http.response.body', body => 'last', more => $more });
+                await Future->wait_all($blocked);
+                $returned = 1;
+            };
+            my $server = create_test_server(app => $app,
+                log_level => 'warn', logger => sub { push @log, $_[0]{message} });
+            my ($conn, $stream, $sock) = create_h2_connection(app => $app, server => $server);
+            my $client = create_client(on_header => sub {
+                my ($id, $name, $value) = @_;
+                $status{$id} = $value if $name eq ':status';
+                return 0;
+            });
+            complete_h2_handshake($client, $sock);
+            my %get = (method => 'GET', scheme => 'https', authority => 'localhost');
+            my $id = $client->submit_request(%get, path => '/stream');
+            $sock->syswrite($client->mem_send);
+            ok(pump_until(sub { $blocked && !$blocked->is_ready }, 3), 'send waits for window');
+            my $entry = $conn->{h2_streams}{$id};
+            my $bytes = $entry->{send_queue_bytes};
+            $client->submit_rst_stream($id, $code);
+            $sibling = $client->submit_request(%get, path => '/other');
+            $sock->syswrite($client->mem_send);
+            ok(pump_until(sub { $returned }, 3), 'reset releases the blocked send');
+            is([$blocked->is_failed ? ($blocked->failure)[1,2] : ()],
+                ['pagi.disconnected', 'client_closed'], 'interrupted write reports reset');
+            is($state->disconnect_reason, 'client_closed', 'the peer ended this stream');
+            ok(!$state->response_complete, 'the response did not finish');
+            is($entry->{send_queue_bytes}, $bytes, 'no bytes enqueued after reset');
+            ok(pump_until(sub {
+                my $buf;
+                $client->mem_recv($buf) if $sock->sysread($buf, 65536);
+                return $status{$sibling};
+            }, 3), 'the sibling stream received headers');
+            is($status{$sibling}, 204, 'the sibling response succeeded');
+            is([grep { /incomplete|without completing/ } @log], [], 'no incomplete response warning');
+            $server->shutdown->get;
+            $loop->remove($server);
+        };
+    }
+}
+
+subtest 'a watermark callback can abort before the next filehandle read' => sub {
+    my ($at_abort, $after, $failure);
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        my $bytes = 'x' x 512_000;
+        open my $fh, '<', \$bytes or die $!;
+        my $state = $scope->{'pagi.connection'};
+        $scope->{'pagi.transport'}->on_high_water(sub {
+            $at_abort = tell $fh;
+            $state->abort('water');
+        });
+        await $send->({type => 'http.response.start', status => 200, headers => []});
+        my $body = $send->({type => 'http.response.body', fh => $fh});
+        await Future->wait_all($body);
+        $after = tell $fh;
+        $failure = [($body->failure)[1,2]] if $body->is_failed;
+    };
+    my ($conn, $stream, $sock, $server) = create_h2_connection(app => $app);
+    my $client = create_client();
+    complete_h2_handshake($client, $sock);
+    $client->submit_request(method => 'GET', path => '/', scheme => 'https', authority => 'localhost');
+    $sock->syswrite($client->mem_send);
+    ok pump_until(sub { defined $after }, 2);
+    ok $at_abort && $at_abort < 512_000, 'aborted partway through';
+    is $after, $at_abort, 'no extra chunk consumed';
+    is $failure, ['pagi.disconnected', 'app_abort'];
+    $stream->close_now;
     $server->shutdown->get;
     eval { $loop->remove($server) };
 };

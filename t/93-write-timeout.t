@@ -80,7 +80,36 @@ sub first_connection {
     return $conn;
 }
 
-# 8 MB of sends the application does not await, then it waits for the end.
+# A queued write may finish before the timeout. Only writes still pending
+# when the scope ends must fail, and none may be cancelled by the server.
+sub watch_sends {
+    my ($seen, $conn, @sent) = @_;
+    my @pending = grep { !$_->is_ready } @sent;
+    $seen->{pending} = scalar @pending;
+    $seen->{late_successes} = 0;
+    for my $write (@pending) {
+        $write->on_done(sub { ++$seen->{late_successes} if defined $conn->disconnect_reason });
+    }
+}
+
+async sub join_sends {
+    my ($seen, @sent) = @_;
+    await Future->wait_all(@sent);
+    $seen->{failures} = [map { [($_->failure)[1,2]] } grep { $_->is_failed } @sent];
+    $seen->{cancelled} = grep { $_->is_cancelled } @sent;
+}
+
+sub assert_sends {
+    my ($seen) = @_;
+    is($seen->{late_successes}, 0, 'no send succeeded after the timeout');
+    is($seen->{cancelled}, 0, 'no send was cancelled');
+    my $failed = scalar @{$seen->{failures} // []};
+    ok($failed, 'the timeout interrupted pending sends');
+    is($seen->{failures}, [ (['pagi.disconnected', 'write_timeout']) x $failed ],
+        'every interrupted send failed with write_timeout');
+}
+
+# Issue 8 MB of sends, then wait for the end and join them all.
 sub flood_app {
     my ($seen) = @_;
     return async sub {
@@ -96,14 +125,14 @@ sub flood_app {
             await $send->({ type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
             @sent = map { $send->({ type => 'http.response.body', body => 'x' x 65_536, more => 1 }) } 1 .. 128;
         }
-        $seen->{pending} = grep { !$_->is_ready } @sent;
-        my $event;
-        do { $event = await $receive->() } until $event->{type} =~ /disconnect\z/;
-        $seen->{event}   = $event->{type};
+        watch_sends($seen, $conn, @sent);
+        await $receive->();  # the empty GET
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $seen->{failure} = [($read->failure)[1,2]] if $read->is_failed;
         $seen->{reason}  = $conn->disconnect_reason;
         $seen->{closed_at} = time;
-        await Future->wait_all(@sent);
-        $seen->{all_resolved} = (grep { $_->is_done } @sent) == @sent ? 1 : 0;
+        await join_sends($seen, @sent);
     };
 }
 
@@ -133,15 +162,15 @@ subtest 'a client that stops reading is disconnected with write_timeout' => sub 
     my $t0 = time;
     syswrite($sock, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     my $conn = first_connection($server);
-    ok(pump_until(sub { exists $seen{all_resolved} }, 10), 'the application saw the connection end');
+    ok(pump_until(sub { exists $seen{failures} }, 10), 'the application joined every send');
     # The socket itself is closed at once, not left waiting to drain to a
     # client that is not reading.
     ok(pump_until(sub { socket_closed($conn) }, 2), 'and the server closed the socket');
     ok($seen{pending} > 0, "$seen{pending} sends were still queued");
-    is($seen{event}, 'http.disconnect', 'it received http.disconnect');
+    is($seen{failure}, ['pagi.disconnected', $seen{reason}], 'the HTTP read failed with the scope reason');
     is($seen{reason}, 'write_timeout', 'with reason write_timeout');
     ok($seen{closed_at} - $t0 < 3, sprintf('after %.2fs', $seen{closed_at} - $t0));
-    is($seen{all_resolved}, 1, 'every pending send resolved');
+    assert_sends(\%seen);
     my @warns = grep { ($_->{level} // '') eq 'warn' && ($_->{message} // '') =~ /Write timeout \(0\.5s\)/ } @log;
     is(scalar @warns, 1, 'one warn line names the timeout');
     close $sock;
@@ -211,9 +240,7 @@ subtest 'a connection with nothing queued is not timed out' => sub {
         my $conn = $scope->{'pagi.connection'};
         if ($scope->{type} eq 'sse') {
             await $send->({ type => 'sse.start' });
-            my $event;
-            do { $event = await $receive->() } until $event->{type} =~ /disconnect\z/;
-            $seen{sse_reason} = $conn->disconnect_reason;
+            $seen{sse_reason} = await $conn->end_future;
             return;
         }
         await $send->({ type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
@@ -257,11 +284,12 @@ subtest 'a stalled SSE client is disconnected with write_timeout' => sub {
     my $sock = small_window_connect($server);
     syswrite($sock, "GET /events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n");
     my $conn = first_connection($server);
-    ok(pump_until(sub { exists $seen{'all_resolved'} }, 10), 'the stream ended');
+    ok(pump_until(sub { exists $seen{failures} }, 10), 'the application joined every SSE send');
     ok(pump_until(sub { socket_closed($conn) }, 2), 'the server closed the socket');
     ok($seen{pending} > 0, "$seen{pending} events were queued");
-    is($seen{event}, 'sse.disconnect', 'with sse.disconnect');
+    is($seen{failure}, ['pagi.disconnected', $seen{reason}], 'the SSE read failed with the scope reason');
     is($seen{reason}, 'write_timeout', 'and reason write_timeout');
+    assert_sends(\%seen);
     close $sock;
     stop_server($server);
 };
@@ -275,22 +303,24 @@ subtest 'a stalled WebSocket client is disconnected: code 1006, write_timeout' =
         await $receive->();
         await $send->({ type => 'websocket.accept' });
         my @sent = map { $send->({ type => 'websocket.send', bytes => 'W' x 65_000 }) } 1 .. 128;
-        $seen{pending} = grep { !$_->is_ready } @sent;
+        watch_sends(\%seen, $conn, @sent);
         my $event;
         do { $event = await $receive->() } until $event->{type} eq 'websocket.disconnect';
         $seen{code} = $event->{code};
         $seen{reason} = $conn->disconnect_reason;
+        await join_sends(\%seen, @sent);
     };
     my $server = start_server($app, write_timeout => 0.5);
     my $sock = small_window_connect($server);
     syswrite($sock, join "\r\n", 'GET /ws HTTP/1.1', 'Host: localhost', 'Upgrade: websocket',
         'Connection: Upgrade', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version: 13', '', '');
     my $conn = first_connection($server);
-    ok(pump_until(sub { exists $seen{reason} }, 10), 'the application saw the disconnect');
+    ok(pump_until(sub { exists $seen{failures} }, 10), 'the application joined every WebSocket send');
     ok(pump_until(sub { socket_closed($conn) }, 2), 'the server closed the socket');
     ok($seen{pending} > 0, "$seen{pending} frames were queued");
     is($seen{code}, 1006, 'code 1006: no closing handshake');
     is($seen{reason}, 'write_timeout', 'reason write_timeout');
+    assert_sends(\%seen);
     close $sock;
     stop_server($server);
 };
@@ -310,9 +340,11 @@ subtest 'over TLS a stalled client is disconnected with write_timeout' => sub {
     ok(pump_until(sub { $sock->connect_SSL }, 10), 'TLS handshake done');
     syswrite($sock, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     my $conn = first_connection($server);
-    ok(pump_until(sub { exists $seen{all_resolved} }, 10), 'the application saw the connection end');
+    ok(pump_until(sub { exists $seen{failures} }, 10), 'the application joined every TLS send');
     ok(pump_until(sub { socket_closed($conn) }, 2), 'the server closed the socket');
     is($seen{reason}, 'write_timeout', 'with reason write_timeout');
+    is($seen{failure}, ['pagi.disconnected', $seen{reason}], 'the TLS read failed with the scope reason');
+    assert_sends(\%seen);
     close $sock;
     stop_server($server);
 };
@@ -341,14 +373,7 @@ subtest 'workers mode: a stalled client of a worker is disconnected' => sub {
     skip_all 'set RELEASE_TESTING=1 for the workers-mode test' unless $ENV{RELEASE_TESTING};
     my $dir = tempdir(CLEANUP => 1);
     my $port_file = "$dir/port";
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
-        return unless $scope->{type} eq 'http';
-        await $send->({ type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
-        my @sent = map { $send->({ type => 'http.response.body', body => 'x' x 65_536, more => 1 }) } 1 .. 128;
-        my $event;
-        do { $event = await $receive->() } until $event->{type} =~ /disconnect\z/;
-    };
+    my $app = flood_app({});
     my $master = fork() // die "fork: $!";
     if ($master == 0) {
         my $child_loop = IO::Async::Loop->new;

@@ -1,19 +1,18 @@
 #!/usr/bin/env perl
 
 # =============================================================================
-# Test: Settlement of pending I/O at disconnect (spec 0.5 / Www 0.4)
+# Test: Settlement of pending I/O at disconnect (Core 0.7 / WWW 0.8)
 #
 # Pins the now-normative contract end-to-end over real sockets:
 # 1. A send Future parked on backpressure when the client disconnects
-#    settles by RESOLVING successfully -- never fails, never hangs.
+#    fails with the reason recorded on the scope.
 # 2. The resumed coroutine observes the connection-state transition already
 #    complete: is_connected() false, disconnect_reason() set (Www.pod
 #    State Transition Order invariant).
 # 3. on_disconnect callbacks are never invoked synchronously within the
 #    application's call into $send (callback invocation context).
-# 4. A receive Future pending at disconnect resolves with the protocol's
-#    disconnect event (http.disconnect / websocket.disconnect /
-#    sse.disconnect).
+# 4. Abnormal HTTP and SSE reads fail with the scope reason. A WebSocket
+#    keeps its close event and metadata.
 #
 # HTTP/2 coverage (RST_STREAM settlement) lives in
 # t/http2/40-pending-io-at-disconnect.t.
@@ -86,10 +85,10 @@ sub shutdown_server {
 }
 
 # =============================================================================
-# 1. HTTP: parked send resolves; state updated on resume; callback context
+# 1. HTTP: parked send fails; state updated on resume; callback context
 # =============================================================================
 
-subtest 'h1 http: parked send resolves at abrupt disconnect' => sub {
+subtest 'h1 http: parked send fails at abrupt disconnect' => sub {
     my %obs = (started => 0, completed => 0, cb_count => 0);
     my $chunk = 'x' x 65536;
 
@@ -118,12 +117,9 @@ subtest 'h1 http: parked send resolves at abrupt disconnect' => sub {
             my $f = $send->({ type => 'http.response.body', body => $chunk, more => 1 });
             $in_send_frame = 0;
             my $ok = eval { await $f; 1 };
+            $obs{completed}++ if $ok;
             unless ($ok) {
-                $obs{send_failed} = "$@";
-                last;
-            }
-            $obs{completed}++;
-            if (!$conn->is_connected && !$obs{resumed}) {
+                $obs{failure} = [($f->failure)[1,2]];
                 # The invariant under test: by the time the awaiting
                 # coroutine resumes, the transition is already complete.
                 $obs{resumed} = {
@@ -169,8 +165,7 @@ subtest 'h1 http: parked send resolves at abrupt disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after disconnect (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{failure}, ['pagi.disconnected', $obs{resumed}{reason}], 'parked send failed with the scope reason');
     ok($obs{resumed}, 'application resumed from the parked send and observed disconnect');
     is($obs{resumed}{connected}, 0, 'resumed coroutine sees is_connected false');
     like($obs{resumed}{reason}, qr/^(client_closed|write_error|read_error)$/,
@@ -184,10 +179,10 @@ subtest 'h1 http: parked send resolves at abrupt disconnect' => sub {
 };
 
 # =============================================================================
-# 2. HTTP: pending receive resolves with http.disconnect
+# 2. HTTP: pending receive fails on client loss
 # =============================================================================
 
-subtest 'h1 http: pending receive resolves with http.disconnect' => sub {
+subtest 'h1 http: pending receive fails on client loss' => sub {
     my %obs;
 
     my $app = async sub {
@@ -198,8 +193,10 @@ subtest 'h1 http: pending receive resolves with http.disconnect' => sub {
         $obs{first_type} = $first->{type};
         $obs{first_done} = 1;
 
-        my $second = await $receive->();
-        $obs{second_type} = $second->{type};
+        my $second = $receive->();
+        await Future->wait_all($second);
+        $obs{failure} = [($second->failure)[1,2]] if $second->is_failed;
+        $obs{reason} = $scope->{'pagi.connection'}->disconnect_reason;
         $obs{app_completed} = 1;
         return;
     };
@@ -215,16 +212,16 @@ subtest 'h1 http: pending receive resolves with http.disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after disconnect (pending receive did not hang)');
-    is($obs{second_type}, 'http.disconnect', 'pending receive resolved with http.disconnect');
+    is($obs{failure}, ['pagi.disconnected', $obs{reason}], 'post-EOF receive failed with the recorded reason');
 
     shutdown_server($server);
 };
 
 # =============================================================================
-# 3. WebSocket: parked send resolves; disconnect reported via receive
+# 3. WebSocket: parked send fails; disconnect reported via receive
 # =============================================================================
 
-subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
+subtest 'websocket: parked send fails at abrupt disconnect' => sub {
     my %obs = (started => 0, completed => 0);
     my $payload = 'w' x 16384;
 
@@ -243,7 +240,9 @@ subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
                 1;
             };
             unless ($ok) {
-                $obs{send_failed} = "$@";
+                my $error = $@;
+                $obs{send_failure} = [$error->category, $error->details];
+                $obs{reason} = $scope->{'pagi.connection'}->disconnect_reason;
                 last;
             }
             $obs{completed}++;
@@ -293,8 +292,7 @@ subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after disconnect (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked websocket send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    is($obs{send_failure}, ['pagi.disconnected', $obs{reason}], 'parked send failed with the scope reason');
     is($obs{disconnect_type}, 'websocket.disconnect',
         'receive reported websocket.disconnect');
     is($obs{disconnect_code}, 1006, 'abnormal closure reports code 1006');
@@ -303,10 +301,10 @@ subtest 'websocket: parked send resolves at abrupt disconnect' => sub {
 };
 
 # =============================================================================
-# 4. SSE: parked send resolves; disconnect reported via receive
+# 4. SSE: parked send fails; disconnect reported via receive
 # =============================================================================
 
-subtest 'sse: parked send resolves at abrupt disconnect' => sub {
+subtest 'sse: parked send fails at abrupt disconnect' => sub {
     my %obs = (started => 0, completed => 0);
     my $payload = 's' x 16384;
 
@@ -323,15 +321,18 @@ subtest 'sse: parked send resolves at abrupt disconnect' => sub {
                 1;
             };
             unless ($ok) {
-                $obs{send_failed} = "$@";
+                my $error = $@;
+                $obs{send_failure} = [$error->category, $error->details];
+                $obs{reason} = $scope->{'pagi.connection'}->disconnect_reason;
                 last;
             }
             $obs{completed}++;
         }
 
-        my $event = await $receive->();
-        $obs{disconnect_type}   = $event->{type};
-        $obs{disconnect_reason} = $event->{reason};
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $obs{failure} = [($read->failure)[1,2]] if $read->is_failed;
+        $obs{disconnect_reason} = $scope->{'pagi.connection'}->disconnect_reason;
         $obs{app_completed}     = 1;
         return;
     };
@@ -368,11 +369,10 @@ subtest 'sse: parked send resolves at abrupt disconnect' => sub {
 
     ok(pump_until(sub { $obs{app_completed} }, 10),
         'application completed after disconnect (parked send did not hang)');
-    ok(!$obs{send_failed}, 'the parked sse send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
-    is($obs{disconnect_type}, 'sse.disconnect', 'receive reported sse.disconnect');
+    is($obs{send_failure}, ['pagi.disconnected', $obs{reason}], 'parked send failed with the scope reason');
+    is($obs{failure}, ['pagi.disconnected', $obs{disconnect_reason}], 'first SSE receive fails after peer loss');
     like($obs{disconnect_reason}, qr/^(client_closed|write_error|read_error|write_timeout)$/,
-        'sse.disconnect carries a standard reason');
+        'the scope records a standard reason');
 
     shutdown_server($server);
 };
@@ -428,5 +428,39 @@ subtest 'h1 http: receive after a completed response resolves with http.disconne
     close($sock);
     shutdown_server($server);
 };
+
+for my $kind (qw(http sse)) {
+    for my $chunked (0, 1) {
+        subtest "$kind POST interrupted during " . ($chunked ? 'chunked' : 'fixed-length') . ' input' => sub {
+            my ($prefix, $read, $state, $reason, @failures);
+            my $app = async sub {
+                my ($scope, $receive) = @_;
+                die 'unsupported scope' unless $scope->{type} eq $kind;
+                $state = $scope->{'pagi.connection'};
+                $prefix = await $receive->();
+                $read = $receive->();
+                await Future->wait_all($read);
+                $reason = await $state->end_future;
+                for my $f ($read, $receive->()) {
+                    push @failures, $f->is_failed ? [($f->failure)[1,2]] : 'unexpected result';
+                }
+                return;
+            };
+            my $server = start_server($app);
+            my $sock = connect_client($server->port);
+            my $accept = $kind eq 'sse' ? "Accept: text/event-stream\r\n" : '';
+            my $body = $chunked ? "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+                                : "Content-Length: 6\r\n\r\nabc";
+            syswrite($sock, "POST / HTTP/1.1\r\nHost: localhost\r\n$accept$body");
+            ok(pump_until(sub { $read }, 2) && !$read->is_ready, 'reader waiting for remaining bytes');
+            close $sock;
+            ok(pump_until(sub { @failures == 2 }, 2), 'both reads answered');
+            is($prefix, { type => "$kind.request", body => 'abc', more => 1 }, 'earlier bytes still valid');
+            is($reason, 'client_closed', 'end_future resolves normally');
+            is(\@failures, [ (['pagi.disconnected', $reason]) x 2 ], 'pending and later reads agree');
+            shutdown_server($server);
+        };
+    }
+}
 
 done_testing;

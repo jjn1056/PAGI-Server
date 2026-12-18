@@ -399,6 +399,11 @@ subtest 'a stream whose body is not sent is bounded alike' => sub {
     }
 };
 
+sub io_failure {
+    my ($future) = @_;
+    return $future && $future->is_failed ? [($future->failure)[1,2]] : undef;
+}
+
 # With a budget of 1 and thirty streams on one connection, a stream's send is
 # held almost all the time and its turn comes round every thirty-odd loop turns.
 sub endless_streams {
@@ -411,16 +416,27 @@ sub endless_streams {
         if ($scope->{path} eq '/burst') {
             # Twelve sends at once: with the count spent, four go through and eight are held.
             $state->{burst} = [map { $send->({ type => 'http.response.body', body => $LINE, more => 1 }) } 1 .. 12];
-            await $receive->();                              # the request
-            $state->{burst_event} = await $receive->();      # parked until the stream ends
-            await $send->({ type => 'http.response.body', body => '' });
+            my $writes = Future->wait_all(@{ $state->{burst} });
+            await $receive->();       # the request
+            my $read = $receive->();
+            await Future->wait_all($read);
+            $state->{burst_failure} = io_failure($read);
+            my $late = $send->({ type => 'http.response.body', body => '' });
+            await Future->wait_all($writes, $late);
+            $state->{late_failure} = io_failure($late);
             $state->{burst_finished} = 1;
             return;
         }
         until ($state->{stop}) {
             $state->{current}{$id} = $send->({ type => 'http.response.body', body => $LINE, more => 1 });
             $state->{count}{$id}++;
-            await $state->{current}{$id};
+            my $write = $state->{current}{$id};
+            await Future->wait_all($write);
+            unless ($write->is_done) {
+                $state->{failures}{$id} = io_failure($write);
+                $state->{finished}++;
+                return;
+            }
         }
         $state->{finished}++;
         await $send->({ type => 'http.response.body', body => '' });
@@ -442,7 +458,7 @@ sub endless_streams {
     return ($pair, @sids);
 }
 
-subtest 'a held send resolves when the client resets its stream' => sub {
+subtest 'a held send fails when the client resets its stream' => sub {
     my %state;
     my ($pair, @sids) = endless_streams(30, \%state);
     my $held = $state{current}{0};
@@ -450,9 +466,10 @@ subtest 'a held send resolves when the client resets its stream' => sub {
     $pair->{client}->submit_rst_stream($sids[0], 8);   # CANCEL
     $pair->{sock}->syswrite($pair->{client}->mem_send);
     $loop->loop_once(0.01) for 1 .. 5;
-    ok($held->is_done, 'five loop turns after the reset, it has resolved, not failed');
-    # Every application runs to its end before the server stops, the reset
-    # stream's included (its sends are no-ops now).
+    is(io_failure($held), ['pagi.disconnected', 'client_closed'],
+        'the held send failed within five loop turns of the reset');
+    is($state{failures}, { 0 => ['pagi.disconnected', 'client_closed'] },
+        'only the reset stream stopped producing');
     $state{stop} = 1;
     my $turns = 0;
     exchange($pair) until ($state{finished} // 0) >= 30 || ++$turns > 5000;
@@ -461,7 +478,7 @@ subtest 'a held send resolves when the client resets its stream' => sub {
 };
 
 # A callback the application put on a held send runs when the stream's end
-# resolves it. One that dies must not strand the stream's other held sends,
+# fails it. One that dies must not strand the stream's other held sends,
 # nor stop the rest of the stream's ending.
 subtest 'a callback that dies on a held send when the client resets its stream does not strand the others' => sub {
     my %state;
@@ -474,14 +491,16 @@ subtest 'a callback that dies on a held send when the client resets its stream d
     }
     my @held = grep { !$_->is_ready } @{ $state{burst} };
     cmp_ok(scalar @held, '>=', 2, scalar(@held) . ' of its twelve sends are held');
-    $held[0]->on_done(sub { die "callback boom\n" });
+    $held[0]->on_fail(sub { die "callback boom\n" });
     $pair->{client}->submit_rst_stream($burst, 8);   # CANCEL
     $pair->{sock}->syswrite($pair->{client}->mem_send);
     my $escaped;
     for my $turn (1 .. 5) { eval { $loop->loop_once(0.01); 1 } or $escaped = $@ }
     is($escaped, undef, 'the death does not reach the event loop');
-    is(scalar(grep { !$_->is_done } @held), 0, 'five loop turns after the reset, every held send has resolved');
-    is($state{burst_event}{type}, 'http.disconnect', 'and its application was told the stream ended');
+    my $failure = ['pagi.disconnected', 'client_closed'];
+    is([map { io_failure($_) } @held], [($failure) x @held],
+        'within five loop turns of reset every held send failed');
+    is($state{burst_failure}, $failure, 'the parked receive also reported the reset');
     # The connection itself is unharmed. What was already on its way to the
     # client is read first, so that only what the server sends from here on
     # counts.
@@ -496,18 +515,24 @@ subtest 'a callback that dies on a held send when the client resets its stream d
     $state{stop} = 1;
     $turns = 0;
     exchange($pair) until (($state{finished} // 0) >= 30 && $state{burst_finished}) || ++$turns > 5000;
+    ok($state{burst_finished}, 'the application joined every send despite the dying callback');
+    is($state{late_failure}, $failure, 'the late final send failed too');
     is($state{finished}, 30, 'and every application ran to its end');
     stop_server($pair->{server});
 };
 
-subtest 'a held send resolves when the connection closes' => sub {
+subtest 'a held send fails when the connection closes' => sub {
     my %state;
     my ($pair, @sids) = endless_streams(30, \%state);
     my @held = grep { !$_->is_ready } values %{ $state{current} };
     cmp_ok(scalar @held, '>=', 29, scalar(@held) . ' sends are held');
     close $pair->{sock};
     $loop->loop_once(0.01) for 1 .. 5;
-    is(scalar(grep { !$_->is_done } @held), 0, 'five loop turns after the client closed, every one has resolved');
+    my $failure = ['pagi.disconnected', 'client_closed'];
+    is([map { io_failure($_) } @held], [($failure) x @held],
+        'every held send failed within five turns of connection loss');
+    is($state{failures}, { map { $_ => $failure } 0 .. 29 },
+        'every stream stopped producing on its first affected send');
     $state{stop} = 1;
     pump_until(sub { ($state{finished} // 0) >= 30 }, 10);
     is($state{finished}, 30, 'and every application ran to its end');
