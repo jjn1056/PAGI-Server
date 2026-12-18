@@ -157,8 +157,8 @@ subtest 'SSE scope type is sse' => sub {
         close $sock;
 
         is($scope_type, 'sse', 'Scope type is sse');
-        is($pagi->{version}, '0.6', 'SSE scope uses core PAGI version 0.6');
-        is($pagi->{spec_version}, '0.7', 'SSE scope reports spec_version 0.7');
+        is($pagi->{version}, '0.7', 'SSE scope uses core PAGI version 0.7');
+        is($pagi->{spec_version}, '0.8', 'SSE scope reports spec_version 0.8');
     }
 
     $server->shutdown->get;

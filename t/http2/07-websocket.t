@@ -271,8 +271,8 @@ subtest 'Extended CONNECT creates websocket scope' => sub {
     if (@scopes) {
         my $scope = $scopes[0];
         is($scope->{type}, 'websocket', 'scope type is websocket');
-        is($scope->{pagi}{version}, '0.6', 'h2 WebSocket scope uses core PAGI version 0.6');
-        is($scope->{pagi}{spec_version}, '0.7', 'h2 WebSocket scope reports spec_version 0.7');
+        is($scope->{pagi}{version}, '0.7', 'h2 WebSocket scope uses core PAGI version 0.7');
+        is($scope->{pagi}{spec_version}, '0.8', 'h2 WebSocket scope reports spec_version 0.8');
         is($scope->{http_version}, '2', 'http_version is 2');
         is($scope->{path}, '/ws/chat', 'path is /ws/chat');
         is($scope->{scheme}, 'ws', 'scheme is ws (WebSocket, no TLS in test)');

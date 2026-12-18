@@ -1266,11 +1266,10 @@ B<CLI:> C<--max-receive-queue 500>
 Maximum number of C<receive()> calls, on one scope, that the server will
 answer with a synthesized disconnect event before failing them instead.
 
-The spec has a scope's disconnect event re-delivered: once
-C<http.disconnect>, C<websocket.disconnect> or C<sse.disconnect> has been
-delivered, a further C<receive()> resolves with that event again, because
-the event reports the scope's terminal state rather than delivering a
-message. An application that loops on C<receive()> without ever checking for
+HTTP and SSE repeat their disconnect event after a clean end.
+After an abnormal end their reads fail with C<pagi.disconnected> and
+do not count against this limit. WebSocket reads repeat the disconnect
+event for either outcome. An application that loops on C<receive()> without ever checking for
 the event therefore never yields: the server answers each call from an
 already-resolved Future, the event loop never turns, and every other
 connection the process is serving is starved.
@@ -1886,9 +1885,9 @@ C<request_timeout> applies during active request processing.
 Disconnect a client that has stopped reading. While bytes are waiting to be
 written to a connection, if the client takes none of them for this many
 seconds, the connection is closed at once with the disconnect reason
-C<write_timeout> (L<PAGI::Spec::Www>): an C<http> scope receives
-C<http.disconnect>, an SSE stream ends, and a WebSocket receives
-C<websocket.disconnect> with code C<1006>. One C<warn> line is logged.
+C<write_timeout> (L<PAGI::Spec::Www>). Interrupted sends and HTTP and
+SSE reads fail with C<pagi.disconnected>. A WebSocket receives
+C<websocket.disconnect> with code C<1006> if no peer Close was received.
 
 On HTTP/2 there are two clocks. The connection's is the one above: bytes
 waiting in its write buffer that the client takes none of for this many
@@ -5035,7 +5034,7 @@ async sub _run_lifespan_startup {
     my $scope = {
         type => 'lifespan',
         pagi => {
-            version      => '0.6',
+            version      => '0.7',
             spec_version => '0.3',
             is_worker    => $self->{is_worker} // 0,
             worker_num   => $self->{worker_num},  # undef for single-worker, 1-N for multi-worker

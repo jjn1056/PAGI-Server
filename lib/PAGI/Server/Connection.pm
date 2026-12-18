@@ -1619,9 +1619,7 @@ sub _h2_on_close {
     # never drain.
     $self->_h2_resolve_stream_drain_waiters($stream);
     # Same for a send() parked awaiting the data callback's own terminal
-    # invocation to submit its staged trailers (h2_closed carve-out: a
-    # trailers send racing a disconnect resolves as a successful no-op,
-    # same as every other post-close send).
+    # invocation to submit its staged trailers.
     $self->_h2_resolve_stream_trailer_wait($stream);
     # Drop (don't fire) the app's on_drain fires: this is a close, not a drain.
     # Also break the $stream <-> transport_state cycle so the stream state can be
@@ -2137,8 +2135,8 @@ sub _h2_create_scope {
     return {
         type         => 'http',
         pagi         => {
-            version      => '0.6',
-            spec_version => '0.7',
+            version      => '0.7',
+            spec_version => '0.8',
         },
         http_version => '2',
         method       => $pseudo->{':method'} // 'GET',
@@ -2559,12 +2557,8 @@ sub _h2_create_send {
                 # own $f->fail) is caught into $@ and folds into the same
                 # $ok/rollback handling the direct branch above uses.
                 $ok = eval { await $f; 1 };
-                # $f resolves DONE (not fail) on a whole-connection teardown
-                # too (_close's own sweep releases trailer_wait -- see
-                # _h2_resolve_stream_trailer_wait) -- the h2_closed carve-
-                # out's "successful no-op" contract, same discipline as the
-                # body arms' own post-drain-wait liveness re-check
-                # (:1616-1619 / :1635-1638 above). Without this, a
+                # This private wait also resolves on teardown. Recheck the
+                # stream before touching the session. Without this, a
                 # connection that died while we awaited would leave
                 # $weak_self->{h2_session} undef and the shared tail below
                 # would call a method on it.
@@ -2839,8 +2833,8 @@ sub _h2_create_websocket_scope {
     return {
         type         => 'websocket',
         pagi         => {
-            version      => '0.6',
-            spec_version => '0.7',
+            version      => '0.7',
+            spec_version => '0.8',
         },
         http_version => '2',
         scheme       => $self->_get_ws_scheme,
@@ -3373,8 +3367,8 @@ sub _h2_create_sse_scope {
     return {
         type         => 'sse',
         pagi         => {
-            version      => '0.6',
-            spec_version => '0.7',
+            version      => '0.7',
+            spec_version => '0.8',
         },
         http_version => '2',
         method       => $pseudo->{':method'} // 'GET',
@@ -4489,7 +4483,7 @@ sub _write_out {
 # Every write to the client ends here. The bytes count as queued until the
 # stream's writer (wrapped in start) has written them, so
 # _get_write_buffer_size, which every send asks, costs the same however many
-# writes are queued; the count is PAGI::Spec::Www 0.7's buffered_amount.
+# writes are queued; the count is PAGI::Spec::Www's buffered_amount.
 #
 # A burst of output reaches the stream as one generator (IO::Async::Stream's
 # CODE form of write), not one write per call: each write builds an object
@@ -4550,7 +4544,7 @@ sub _stop_gathering {
     return;
 }
 
-# PAGI::Spec::Www 0.7 "Sends Are Sequential": every send takes a turn on its
+# PAGI::Spec::Www "Sends Are Sequential": every send takes a turn on its
 # connection, in the order the application called $send. It joins the queue
 # when it is called, after its event is validated, and writes only once the
 # sends before it have finished -- their writes and any wait for the buffer
@@ -5888,8 +5882,8 @@ sub _create_scope {
     my $scope = {
         type         => 'http',
         pagi         => {
-            version      => '0.6',
-            spec_version => '0.7',
+            version      => '0.7',
+            spec_version => '0.8',
         },
         http_version => $request->{http_version},
         method       => $request->{method},
@@ -6560,8 +6554,8 @@ sub _scope_disconnect_event {
 }
 
 # One scope's cap on receives answered with a SYNTHESIZED end-of-scope event
-# (PAGI::Server max_disconnect_receives), whether the scope ended abnormally
-# or cleanly. Www.pod "Receiving after the scope's end" reports the end to
+# (PAGI::Server max_disconnect_receives). Failed reads skip this cap.
+# Www.pod "Receiving after the scope's end" reports the end to
 # every later receive(), so an application that never checks for it loops on
 # already-resolved Futures, the event loop never turns, and every other
 # connection in the process is starved. The spec lets a server bound those
@@ -7467,8 +7461,8 @@ sub _create_sse_scope {
     my $scope = {
         type         => 'sse',
         pagi         => {
-            version      => '0.6',
-            spec_version => '0.7',
+            version      => '0.7',
+            spec_version => '0.8',
         },
         http_version => $request->{http_version},
         method       => $request->{method},
@@ -7573,9 +7567,8 @@ sub _create_sse_send {
         # idempotent case; it dies unconditionally).
         my $already_closed = ($seq eq 'closed' || $seq eq 'refusal_complete');
 
-        # Transport already gone for reasons other than our own close (a real
-        # client disconnect): sends are a silent no-op, settled from the loop
-        # (_send_after_close).
+        # Release a queued send without attempting output. _scope_sender
+        # reports the interruption to the application.
         if ($weak_self->{closed} && !$already_closed) {
             await $weak_self->_send_after_close;
             return;
@@ -7939,8 +7932,8 @@ sub _create_websocket_scope {
     my $scope = {
         type         => 'websocket',
         pagi         => {
-            version      => '0.6',
-            spec_version => '0.7',
+            version      => '0.7',
+            spec_version => '0.8',
         },
         http_version => $request->{http_version},
         scheme       => $self->_get_ws_scheme,
@@ -8158,9 +8151,7 @@ sub _create_websocket_send {
         # when the client had already sent its own close frame first, but
         # that's still the app's own logical close (it chose to answer with
         # websocket.close), so a post-close send from the app is a protocol
-        # violation, not a benign transport no-op. A real client disconnect
-        # with no app-initiated terminal in play still falls through to the
-        # plain no-op below, settled from the loop (_send_after_close).
+        # violation. _scope_sender reports a transport interruption.
         my $already_closed = ($seq eq 'closed' || $seq eq 'refusal_complete');
 
         if ($weak_self->{closed} && !$already_closed) {
@@ -9021,9 +9012,9 @@ Keep-alive yields to the usual overrides, each of which closes the connection
 the same way it does outside SSE: a client C<Connection: close>, HTTP/1.0
 semantics, server shutdown, an application exception, a completed refusal, and
 any B<abnormal> end (client disconnect, idle timeout, write error, C<abort>,
-or a stream abandoned without C<sse.close>). An abnormal end is also the only
-thing that delivers C<sse.disconnect> to the application; a clean end never
-does.
+or a stream abandoned without C<sse.close>). On an abnormal end the
+application's receive fails with C<pagi.disconnected>. A receive after
+clean completion returns C<sse.disconnect>.
 
 Ending the stream is decoupled from the application returning. After
 C<sse.close> the application keeps running against a live transport, and any

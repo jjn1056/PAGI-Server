@@ -19,7 +19,7 @@ PAGI::Server::TransportState - Outbound flow-control introspection for a connect
         measure   => sub { $conn->_get_write_buffer_size },
         high      => sub { $conn->{write_high_watermark} },
         low       => sub { $conn->{write_low_watermark} },
-        arm_drain => sub { my $fire = shift; $conn->_wait_for_drain->on_ready($fire) },
+        arm_drain => sub { my $fire = shift; ... },  # only on a real drain
     );
 
     # Read by the application via the scope:
@@ -111,11 +111,14 @@ sub new {
 
     my $pending = $transport->buffered_amount;
 
-Returns the number of bytes the server has accepted for the client and not yet
-written to the network, as an integer: the bytes in the send buffer, plus the
-payloads of sends still waiting their turn (L<PAGI::Spec::Www> 0.7, "Sends Are
-Sequential"). C<0> when everything has been written (or once the underlying
-connection has gone away). A synchronous, non-blocking, non-destructive read.
+Returns the current buffered byte count, including payloads of sends
+waiting their turn. On HTTP/2 it measures this stream's backlog. Bytes
+already handed to the shared connection have left that queue. See
+L<PAGI::Spec::Www/"Sends Are Sequential">.
+
+The count can fall to zero when the connection goes away. To learn
+whether a write succeeded, await its send Future. Neither the count
+nor a successful send tells you what the client received.
 
 =cut
 
@@ -130,10 +133,9 @@ sub buffered_amount {
 
     my $ceiling = $transport->high_water_mark;
 
-Returns the buffered-byte threshold at or above which the server applies
-backpressure (a C<$send> that would exceed it blocks until the buffer drains),
-or C<undef> if unavailable. Applications use it to threshold relative to the
-ceiling rather than hard-coding a byte count.
+Returns the threshold at which the server applies backpressure, or
+C<undef> if unavailable. A send waiting for the buffer to drain can
+fail with C<pagi.disconnected> if the scope ends abnormally.
 
 =cut
 
@@ -217,6 +219,11 @@ below the low mark when registered -- only on an actual high-then-low
 transition. Callbacks run in registration order with no arguments.
 See L</Callback registrations>.
 
+Teardown alone never fires C<on_drain>. If a paused feed can wait
+indefinitely, use C<on_end> on the scope's L<PAGI::Server::ConnectionState>
+to wake that subscription. Await any outstanding send and the subscription's
+cleanup in the handler.
+
 =cut
 
 sub on_drain {
@@ -299,7 +306,7 @@ __END__
 
 L<PAGI::Spec::Www> - "Transport Flow Control" specification
 
-L<PAGI::Server::ConnectionState> - HTTP disconnect-state introspection (sibling handle)
+L<PAGI::Server::ConnectionState> - Observe the end of this scope
 
 L<PAGI::Server::Connection> - Per-connection state machine (internal)
 

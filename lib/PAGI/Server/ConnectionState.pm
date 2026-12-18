@@ -12,19 +12,13 @@ use PAGI::Server::_Registration ();
 
 =head1 NAME
 
-PAGI::Server::ConnectionState - Connection state tracking for HTTP requests
+PAGI::Server::ConnectionState - Scope state for HTTP, WebSocket and SSE
 
 =head1 SYNOPSIS
 
     my $conn = $scope->{'pagi.connection'};
 
-    # Synchronous, non-destructive check
-    if ($conn->is_connected) {
-        # Client still connected
-    }
-
-    # Get disconnect reason (undef while connected)
-    my $reason = $conn->disconnect_reason;
+    my $active = $conn->is_connected;   # snapshot of this scope
 
     # Register a callback for an abnormal end (client gone, timeout, error)
     $conn->on_disconnect(sub {
@@ -37,26 +31,25 @@ PAGI::Server::ConnectionState - Connection state tracking for HTTP requests
         record_completion();
     });
 
-    # Await abnormal disconnect. Always a Future: it resolves on an
-    # abnormal end, and stays pending forever after a clean completion
-    # (use on_complete to observe that case instead).
-    my $reason = await $conn->disconnect_future;
+    # In a listener, wait without consuming input.
+    my $reason = await $conn->end_future;  # undef on a clean end
 
 =head1 DESCRIPTION
 
-PAGI::Server::ConnectionState provides a mechanism for applications to detect
-client disconnection without consuming messages from the receive queue.
+The server supplies one C<pagi.connection> per HTTP request, SSE stream or
+WebSocket, including a separate object for each HTTP/2 stream. It lets you
+observe the end of the scope without consuming request bytes or messages.
 
-This addresses a fundamental limitation in the PAGI (and ASGI) model where
-checking for disconnect via C<receive()> may inadvertently consume request
-body data.
+Under L<PAGI::Spec::Www/"Interrupted I/O">, an abnormal end fails every
+pending and subsequent HTTP and SSE receive. It also fails pending and
+subsequent sends on all three scope types.
+The failure category is C<pagi.disconnected> and its first detail is the
+scope's L</disconnect_reason>. The server records this reason before
+resuming a parked reader or writer. Previously settled Futures keep their
+results. A WebSocket reader still receives C<websocket.disconnect>.
 
-The C<disconnect_future()> method lazily creates a Future only when called,
-avoiding allocation overhead for simple request/response handlers that don't
-need async disconnect detection.
-
-See the "Connection State" section in L<PAGI::Spec::Www> for the full
-specification.
+To wait for either outcome use L</end_future>. To wake an idle subscription
+use L</on_end>. The handler owns any outstanding work and cleanup.
 
 =head1 METHODS
 
@@ -110,10 +103,12 @@ sub new {
 
     my $connected = $conn->is_connected;  # Boolean
 
-Returns true if the connection is still open, false if disconnected.
+Returns a snapshot of this scope. It is true while the scope is active
+and false after either a clean or an abnormal end. The underlying socket
+may still serve other requests.
 
-This is a synchronous, non-destructive check that does not consume
-messages from the receive queue.
+Use it before starting expensive work you can skip. The client can leave
+between the check and a send. Await each send to learn its result.
 
 =cut
 
@@ -130,7 +125,9 @@ True once the server has started this request's response: an accepted
 C<http.response.start> (from the application, a framework, a middleware, or a
 server-synthesized error/backstop response), an accepted C<websocket.accept>, or
 an accepted C<sse.start> (L<PAGI::Spec::Www/"Meaning per scope">).
-Server-owned; read-only to applications.
+A true value alone cannot tell you whether the server accepted a session
+or started a refusal. Await the accept or start send before treating the
+session as established.
 
 =cut
 
@@ -146,7 +143,9 @@ sub _mark_response_started { $_[0]->{_response_started} = 1; return }
 
 Returns true (C<1>) once this request has reached the clean C<completed>
 terminal state, false (C<0>) while still active and false after an abnormal
-end. Required by L<PAGI::Spec::Www/"Connection Object Interface"> (sub-spec 0.6).
+end. Queuing the final event leaves the scope active while its output is
+pending. Completion records the server's work. It cannot establish that
+the client received the response. See L<PAGI::Spec::Www/"Meaning per scope">.
 
 =cut
 
@@ -163,13 +162,17 @@ Standard reason strings:
 
 =over 4
 
-=item * C<client_closed> - Client initiated clean close (TCP FIN) mid-request
+=item * C<client_closed> - The client left during a request, including an HTTP/2 stream reset
 
 =item * C<client_timeout> - Client stopped responding (read timeout)
 
 =item * C<idle_timeout> - Connection or stream idle too long, before a request arrived or mid-stream on a quiet WebSocket or SSE session
 
 =item * C<keepalive_timeout> - Keep-alive connection idled out between requests, or a WebSocket keepalive ping received no pong within its timeout
+
+=item * C<close_timeout> - The WebSocket peer did not answer a Close in time
+
+=item * C<close_incomplete> - The peer sent a Close but the transport or HTTP/2 stream did not finish closing in time
 
 =item * C<write_timeout> - Response write timed out
 
@@ -230,10 +233,10 @@ the peer's Close carried no code, and C<1006> when the transport ended with no
 Close frame at all. On C<http> and C<sse> scopes it is always C<undef>.
 
 Like every terminal fact it is populated before C<on_complete>/C<on_disconnect>
-and C<on_end> fire, so the first callback sees the final value. The same code
-is also delivered in the C<websocket.disconnect> receive event; this accessor
-lets a component that does not own the receive queue read it without consuming
-it. See L<PAGI::Spec::Www/"Connection State">.
+and C<on_end> fire, so the first callback sees the final value. A
+C<websocket.disconnect> event can report a code the server sent for a
+protocol error. This accessor records what the peer sent.
+See L<PAGI::Spec::Www/"Connection State">.
 
 =cut
 
@@ -309,30 +312,10 @@ sub _deliver_terminal {
     my $future = $conn->disconnect_future;  # always a Future
     my $reason = await $future;
 
-Returns a Future that resolves when the connection closes B<abnormally>
-(client disconnect, transport error). On a clean completion the connection
-closes but this Future is deliberately left pending — use C<on_complete> to
-observe normal completion.
-
-The Future is created lazily on first call, avoiding allocation overhead
-for handlers that don't need async disconnect detection. Its behavior
-depends on which of the three connection states is current at call time:
-
-=over 4
-
-=item * B<connected> — a fresh, pending Future is returned; it resolves
-later if C<_mark_disconnected> occurs.
-
-=item * B<disconnected (abnormal)> — a Future already resolved with the
-disconnect reason is returned.
-
-=item * B<completed (clean)> — a Future is returned and left pending
-forever; the completion already happened and was not a disconnect, so
-there is nothing for it to resolve with.
-
-=back
-
-The Future resolves with the disconnect reason string.
+Returns a fresh Future that resolves with the scope's reason on an
+abnormal end. After an abnormal end a new observer is already resolved.
+After a clean end this Future stays pending forever. To observe both
+outcomes use L</end_future>.
 
 Each call returns an independent observer. Cancelling one releases its
 registration without disturbing the other observers.
@@ -346,32 +329,14 @@ sub disconnect_future { $_[0]->_observer('disconnect_future') }
     my $future = $conn->end_future;  # always a Future
     my $reason = await $future;      # reason token on abnormal end, undef on clean
 
-Returns a Future that resolves when the scope reaches B<either> terminal
-outcome: with the C<disconnect_reason> token on an abnormal end, and with
-C<undef> on a clean completion. Termination is the event being observed, not a
-failure of the observer, so this Future B<resolves> for both outcomes and never
-fails. It is the all-outcome sibling of L</disconnect_future> (which resolves
-only on an abnormal end), for a background producer or framework to observe a
-scope's end while any active receive loop keeps using C<receive()>.
-
-The Future is created lazily on first call. Its behavior depends on which of the
-three connection states is current at call time:
-
-=over 4
-
-=item * B<connected> — a fresh, pending Future is returned; it resolves later
-when the scope ends, either way.
-
-=item * B<disconnected (abnormal)> — a Future already resolved with the
-disconnect reason is returned.
-
-=item * B<completed (clean)> — a Future already resolved with C<undef> is
-returned.
-
-=back
+Resolves with the reason on an abnormal end and C<undef> on a clean end.
+It succeeds in both cases, even when a pending read or write fails.
+The server delivers clean completion callbacks before resolving the
+observer. If those callbacks are still queued, the observer waits for them.
 
 Each call returns an independent observer. Keep one signal outside a loop.
-Cancelling it retires just that observer.
+Cancelling it retires just that observer. A handler responsible for
+finishing the response must not wait for its own completion.
 
 =cut
 
@@ -428,10 +393,12 @@ callback runs immediately and any new registration is inert.
 
     $conn->on_disconnect(sub {
         my ($reason, $detail) = @_;
-        # cleanup code
+        record_disconnect($reason);
     });
 
-Registers a callback to be invoked when disconnect occurs.
+Registers a callback for an abnormal end. To count interrupted uploads,
+also track whether the reader received the final request event. A client
+can leave after sending the entire body.
 
 =over 4
 
@@ -461,9 +428,9 @@ sub on_disconnect { $_[0]->_register(on_disconnect => $_[1]) }
         # request finished cleanly
     });
 
-Registers a callback invoked B<only when the request completes successfully>
-(the response was fully delivered without the client disconnecting). It is the
-counterpart to L</on_disconnect>. The two outcomes are mutually exclusive.
+Registers a callback for a clean end. Exactly one of L</on_disconnect>
+and C<on_complete> applies to each scope. An independent application
+error after a completed response leaves that completion intact.
 
 =over 4
 
@@ -489,14 +456,12 @@ sub on_complete { $_[0]->_register(on_complete => $_[1]) }
 
     $conn->on_end(sub {
         my ($reason, $detail) = @_;
-        release_subscription();   # runs on whichever ending occurred
+        $subscription->stop;   # wake its reader
     });
 
-Registers a callback invoked once when the scope reaches its terminal outcome,
-B<clean or abnormal>. Exactly one terminal outcome occurs for a scope, and
-C<on_end> observes whichever it was, so a consumer that must act on either
-ending -- subscription cleanup, a framework's close hook -- registers it instead
-of both L</on_disconnect> and L</on_complete>.
+Registers a callback that runs once on either kind of end. It can run
+while application work still uses a resource. Use it to signal a reader
+that can safely stop. Await cleanup in the handler.
 
 =over 4
 
@@ -627,9 +592,8 @@ sub _mark_disconnected {
 
     $conn->_mark_complete;
 
-B<Internal method> - Called by the server when the request completes
-successfully (the response was fully delivered). Applications should not call
-this method directly.
+B<Internal method> - Called by the server when the scope ends cleanly.
+Applications should not call this method directly.
 
 Transitions to the C<completed> terminal state and invokes C<on_complete>
 callbacks in registration order. It also fires C<on_end> and resolves
@@ -698,6 +662,10 @@ event loop like every other terminal callback (Www.pod "Callback invocation
 context"), never synchronously inside this call. A no-op once the scope has
 reached either terminal state.
 
+An interrupted send or HTTP/SSE receive fails with C<pagi.disconnected>
+and first detail C<app_abort>. A WebSocket receive still returns a
+disconnect event. Await any outstanding send before releasing its resources.
+
 =cut
 
 sub abort {
@@ -729,84 +697,69 @@ __END__
 
 =head1 USAGE
 
-The server provides one instance per scope, in the scope under the
-C<pagi.connection> key. It is present on every scope type -- C<http>,
-C<websocket> and C<sse> -- on both HTTP/1.1 and HTTP/2; the protocol scopes
-carry it in addition to their own disconnect events, and the two always agree:
+For an HTTP upload or POST to an SSE route, await each receive until
+C<http.request> or C<sse.request> has C<more> false or absent. Keep the
+bytes on that event. A clean response can end the scope earlier. In that
+case C<http.disconnect> or C<sse.disconnect> answers the receive without
+a reason, but the reader still lacks a complete body.
 
-    async sub app {
-        my ($scope, $receive, $send) = @_;
-        my $conn = $scope->{'pagi.connection'};
-
-        $conn->is_connected;                   # synchronous, non-destructive
-        $conn->disconnect_reason;              # undef until an abnormal end
-        $conn->on_disconnect(sub { ... });     # abnormal end only
-        $conn->on_complete(sub { ... });       # clean finish only
-        ...
-    }
-
-For a private subscription, arrange for an idle read to wake up.
+For a private subscription that can wait indefinitely, arrange for its
+reader to wake up. Here C<stop> wakes a pending read and C<consume>
+awaits its sends. The subscription clears its waiting state before waking
+a reader, which can resume immediately.
 
     my $registration = $conn->on_end(sub { $subscription->stop });
-    my $ok = eval { await consume($subscription); 1 };
+    my $ok = eval { await consume($subscription, $send); 1 };
     my $error = $@;
     $registration->remove;
     await $subscription->close;
     die $error unless $ok;
 
-The subscription clears its waiting state before waking a reader, which
-can resume immediately. Await sends and required work directly.
-
-Frameworks layered above PAGI typically wrap this object in their own
-request abstractions; this class is the raw per-request surface they
-build on.
+Here C<close> is assumed to succeed. For a subscription whose cleanup
+can also fail, see L<PAGI::Cookbook/Pausing a producer you do not control>.
 
 =head1 EXAMPLE: Basic Connection Check
 
-    async sub handler {
-        my ($scope, $receive, $send) = @_;
-        my $conn = $scope->{'pagi.connection'};
+    use v5.40;
+    use Future::AsyncAwait;
 
-        # Check before expensive work
+    async sub handler ($scope, $receive, $send) {
+        my $conn = $scope->{'pagi.connection'};
         return unless $conn->is_connected;
 
         my $result = await expensive_operation();
-
-        # Check again before responding
-        return unless $conn->is_connected;
-
         await $send->({ type => 'http.response.start', status => 200, headers => [] });
         await $send->({ type => 'http.response.body', body => $result, more => 0 });
     }
 
-=head1 EXAMPLE: Cleanup on Disconnect vs. Completion
+=head1 EXAMPLE: Keeping a file open through a send
 
-    async sub handler {
-        my ($scope, $receive, $send) = @_;
+The handler owns a temporary file. A callback can record the outcome
+while the handler is still generating the report or the server is still
+reading the file. Keep the file in scope until that work finishes.
+
+    use v5.40;
+    use File::Temp;
+    use Future::AsyncAwait;
+
+    async sub download ($scope, $receive, $send) {
         my $conn = $scope->{'pagi.connection'};
-
-        my $temp_file = create_temp_file();
-        my $lock = acquire_lock();
-
-        my $cleanup = sub { $temp_file->unlink; $lock->release };
-
-        # Abnormal end: client vanished, or a timeout/error fired mid-request.
-        $conn->on_disconnect(sub {
-            my ($reason) = @_;
-            $cleanup->();
-            log_info("Client disconnected: $reason");
+        $conn->on_end(sub ($reason, $detail) {
+            record_outcome($reason, $detail);
         });
 
-        # Clean end: the response was fully delivered.
-        $conn->on_complete(sub {
-            $cleanup->();
-            log_info("Delivered OK");
-        });
-
-        # Exactly one of the two callbacks runs, so cleanup happens once.
-        my $result = await process_data($temp_file);
-        await send_response($send, $result);
+        return unless $conn->is_connected;
+        my $file = File::Temp->new;
+        binmode $file;
+        await write_report($file);
+        seek($file, 0, 0) or die "Cannot rewind report: $!";
+        await $send->({ type => 'http.response.start', status => 200, headers => [] });
+        await $send->({ type => 'http.response.body', fh => $file });
     }
+
+Here C<write_report> releases its reference when it finishes. The handler
+holds the last reference to the C<File::Temp> object until it returns or
+unwinds. The callback never closes a handle still in use.
 
 =head1 SEE ALSO
 
