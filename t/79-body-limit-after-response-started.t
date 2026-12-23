@@ -14,7 +14,7 @@ plan skip_all => "Server integration tests not supported on Windows" if $^O eq '
 # ============================================================
 # Test: a request body that crosses max_body_size AFTER the response started
 # ============================================================
-# PAGI::Spec::Www 0.6, "Application Left a Response Incomplete": once a
+# PAGI::Spec::Www, "Application Left a Response Incomplete": once a
 # response has started the server MUST NOT synthesize terminal framing for it
 # and MUST leave it observable as truncated. A 413 submitted at that point is
 # a SECOND response on the same exchange, which the spec forbids and which
@@ -28,7 +28,7 @@ plan skip_all => "Server integration tests not supported on Windows" if $^O eq '
 #   started      ->  no second response. The scope ends abnormally with the
 #                    Standard Disconnect Reason body_too_large, the
 #                    application is told through its connection object, its
-#                    disconnect event and one log line, and the wire is
+#                    failed receive and one log line, and the wire is
 #                    truncated: RST_STREAM INTERNAL_ERROR on HTTP/2 (the rest
 #                    of the connection lives), a close with no terminator on
 #                    HTTP/1.1.
@@ -60,8 +60,7 @@ my $LIMIT = 1000;
 $SIG{ALRM} = sub { die "t/79 exceeded its time bound\n" };
 alarm 300;
 
-# Nothing here may write to stderr unasked, and the one thing that does is
-# pinned rather than hidden (see h1_teardown_warning below).
+# Closing while parsing a chunk must let the active receive settle itself.
 my @warnings;
 $SIG{__WARN__} = sub { push @warnings, $_[0] };
 sub drain_warnings { my @w = @warnings; @warnings = (); return @w }
@@ -71,24 +70,6 @@ sub assert_no_warnings {
     my @w = drain_warnings();
     is(scalar(@w), 0, "$label: nothing was warned to stderr")
         or diag("unexpected: @w");
-}
-
-# A defect this file is the first to reach, and NOT this ending's doing: it
-# fires identically on the unchanged pre-response 413 path (the control case
-# below). _close settles every tracked receive Future, including the one the
-# receive() call now on the stack is still producing, so Future::AsyncAwait
-# sees that call's returning Future resolved out from under it. Every
-# HTTP/1.1 path that closes from inside a receive has it; the fix belongs to
-# the receive/close ordering, not to max_body_size (tracking ledger item
-# L11; remove this pin with that fix). Pinned here so it cannot
-# change or multiply unnoticed.
-sub assert_h1_teardown_warning {
-    my ($label) = @_;
-    my @w = drain_warnings();
-    is(scalar(@w), 1, "$label: exactly one stderr warning, the known h1 close-from-receive one");
-    like($w[0], qr/lost its returning future/,
-        "$label: and it is that one, not an application or protocol error")
-        if @w;
 }
 
 # The two sentences the server says for this ending, spelled out once so the
@@ -240,6 +221,16 @@ sub watch {
     return $conn;
 }
 
+async sub read_until_limit {
+    my ($receive) = @_;
+    while (1) {
+        my $read = $receive->();
+        await Future->wait_all($read);
+        return [($read->failure)[1,2]] if $read->is_failed;
+        return undef unless $read->is_done && $read->get->{more};
+    }
+}
+
 # A streaming response that starts at once and is still open when the client's
 # upload crosses the limit. $read says whether it also consumes the request
 # body: HTTP/1.1 parses a chunked body only from inside $receive, so that is
@@ -260,11 +251,7 @@ sub streaming_app {
         await $send->({ type => 'http.response.body', body => "progress 1\n", more => 1 });
         $r->{started} = 1;
         if ($o{read}) {
-            while (1) {
-                my $ev = await $receive->();
-                push @{$r->{events}}, $ev;
-                last if $ev->{type} =~ /\.disconnect$/;
-            }
+            $r->{failure} = await read_until_limit($receive);
         }
         else {
             await Future->wait_any(
@@ -290,11 +277,7 @@ sub sse_app {
         await $send->({ type => 'sse.send', data => 'hello' });
         $r->{started} = 1;
         if ($o{read}) {
-            while (1) {
-                my $ev = await $receive->();
-                push @{$r->{events}}, $ev;
-                last if $ev->{type} =~ /\.disconnect$/;
-            }
+            $r->{failure} = await read_until_limit($receive);
         }
         else {
             await Future->wait_any(
@@ -317,11 +300,8 @@ sub silent_app {
     return async sub {
         my ($scope, $receive, $send) = @_;
         my $conn = watch($scope, $r);
-        while (1) {
-            my $ev = await $receive->();
-            push @{$r->{events}}, $ev;
-            last if $ev->{type} =~ /\.disconnect$/;
-        }
+        $r->{failure} = await read_until_limit($receive);
+        $r->{response_started} = $conn->response_started;
         $r->{reason} = $conn->disconnect_reason;
         $r->{detail} = $conn->disconnect_detail;
         $r->{returned} = 1;
@@ -406,7 +386,7 @@ SKIP: {
 # ============================================================
 
 SKIP: {
-    skip 'HTTP/2 not available', 10 unless $have_h2;
+    skip 'HTTP/2 not available', 9 unless $have_h2;
 
     my (%r, @log);
     my ($conn, $stream_io, $sock, $server)
@@ -427,12 +407,7 @@ SKIP: {
     $sock->syswrite($client->mem_send);
     h2_exchange($client, $sock, 60);
 
-    my $last = ($r{events} // [])->[-1];
-    is($last->{type}, 'http.disconnect',
-        'h2 pending receive: the parked receive resolved with the scope disconnect event');
-    # Www.pod "Agreement with disconnect events": http.disconnect carries no
-    # reason of its own, so the token lives on the object alone.
-    ok(!exists $last->{reason}, 'h2 pending receive: http.disconnect carries no reason');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'h2 parked receive failed with the scope reason');
     is($r{reason}, 'body_too_large', 'h2 pending receive: the object reports body_too_large');
     is($r{detail}, $DETAIL,          'h2 pending receive: the detail is the same sentence');
 
@@ -502,10 +477,7 @@ subtest 'HTTP/1.1 sse: the overrun ends the scope with body_too_large' => sub {
 
     is($r{reason}, 'body_too_large', 'the object reports body_too_large');
     is($r{detail}, $DETAIL,          'the detail is the same sentence');
-    my $last = ($r{events} // [])->[-1];
-    is($last->{type}, 'sse.disconnect', 'the parked receive resolved with sse.disconnect');
-    is($last->{reason}, 'body_too_large',
-        'sse.disconnect carries the same token as the object');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'parked SSE receive failed with the scope reason');
     is($r{completes} // 0, 0, 'on_complete never fired');
     assert_one_log(\@log, 'HTTP/1.1', 'h1 sse');
 
@@ -513,7 +485,7 @@ subtest 'HTTP/1.1 sse: the overrun ends the scope with body_too_large' => sub {
     like($$wire, qr/data: hello/,     'the started event was delivered');
     unlike($$wire, qr/413/,           'no 413 was written over the started response');
     is($$eof, 1, 'the socket was closed');
-    assert_h1_teardown_warning('h1 sse');
+    assert_no_warnings('h1 sse');
 
     close $sock;
     $loop->remove($server);
@@ -544,8 +516,7 @@ subtest 'HTTP/1.1 http: the overrun truncates the started response' => sub {
     is($r{disconnects}[0], ['body_too_large', $DETAIL],
         'on_disconnect carries the same reason and detail as the object');
     is($r{completes} // 0, 0, 'on_complete never fired');
-    is(($r{events} // [])->[-1]{type}, 'http.disconnect',
-        'the parked receive resolved with the scope disconnect event');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'parked HTTP receive failed with the scope reason');
     assert_one_log(\@log, 'HTTP/1.1', 'h1 http');
 
     like($$wire, qr{^HTTP/1\.1 200 }, 'the client got the 200, not a 413');
@@ -555,7 +526,7 @@ subtest 'HTTP/1.1 http: the overrun truncates the started response' => sub {
     # is how the client sees the response as incomplete rather than as short.
     unlike($$wire, qr/\r\n0\r\n\r\n\z/, 'the chunked terminator was never written');
     is($$eof, 1, 'the socket was closed');
-    assert_h1_teardown_warning('h1 http');
+    assert_no_warnings('h1 http');
 
     close $sock;
     $loop->remove($server);
@@ -581,6 +552,7 @@ subtest 'HTTP/1.1 http: chunk framing overhead alone crosses the limit' => sub {
     $pump->(40);
 
     is($r{reason}, 'body_too_large', 'the object reports body_too_large');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'framing overrun failed the receive');
     is($r{detail}, $DETAIL,          'the detail names the limit and the truncation');
     is($r{completes} // 0, 0,       'on_complete never fired');
     assert_one_log(\@log, 'HTTP/1.1', 'h1 framing overhead');
@@ -588,7 +560,7 @@ subtest 'HTTP/1.1 http: chunk framing overhead alone crosses the limit' => sub {
     like($$wire, qr{^HTTP/1\.1 200 }, 'the client got the 200, not a 413');
     unlike($$wire, qr/413/,           'no 413 was written over the started response');
     is($$eof, 1, 'the socket was closed');
-    assert_h1_teardown_warning('h1 framing overhead');
+    assert_no_warnings('h1 framing overhead');
 
     close $sock;
     $loop->remove($server);
@@ -599,7 +571,7 @@ subtest 'HTTP/1.1 http: chunk framing overhead alone crosses the limit' => sub {
 # ============================================================
 
 SKIP: {
-    skip 'HTTP/2 not available', 5 unless $have_h2;
+    skip 'HTTP/2 not available', 7 unless $have_h2;
 
     my (%r, @log);
     my ($conn, $stream_io, $sock, $server) = h2_conn(app => silent_app(\%r), log => \@log);
@@ -614,12 +586,18 @@ SKIP: {
     );
     $sock->syswrite($client->mem_send);
     h2_exchange($client, $sock, 20);
-    $client->submit_data($sid, ('X' x (2 * $LIMIT)), 0);
+    # Drain a full allowance through the first receive before the next DATA.
+    $client->submit_data($sid, ('X' x $LIMIT), 0);
+    $sock->syswrite($client->mem_send);
+    h2_exchange($client, $sock, 5);
+    $client->submit_data($sid, 'Y', 0);
     $sock->syswrite($client->mem_send);
     h2_exchange($client, $sock, 60);
 
     is($headers{':status'}, '413', 'h2 control: an overrun before any response is still a 413');
+    is($r{response_started}, 1, 'h2 control: the connection records the server-generated 413');
     is($r{reason}, 'body_too_large', 'h2 control: the object still reports body_too_large');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'h2 control: the receive failed before the application responded');
     is($r{detail}, "request body exceeded $LIMIT bytes",
         'h2 control: the pre-response detail is unchanged');
     is(scalar(@log), 0, 'h2 control: the 413 path logs nothing, as before');
@@ -639,11 +617,13 @@ subtest 'HTTP/1.1 control: no response started -> 413' => sub {
     $pump->(40);
 
     like($$wire, qr{^HTTP/1\.1 413 }, 'an overrun before any response is still a 413');
+    is($r{response_started}, 1, 'the connection records the server-generated 413');
     is($r{reason}, 'body_too_large', 'the object still reports body_too_large');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'the receive failed before the application responded');
     is($r{detail}, "request body exceeded $LIMIT bytes",
         'the pre-response detail is unchanged');
     is(scalar(@log), 0, 'the 413 path logs nothing, as before');
-    assert_h1_teardown_warning('h1 control');
+    assert_no_warnings('h1 control');
 
     close $sock;
     $loop->remove($server);

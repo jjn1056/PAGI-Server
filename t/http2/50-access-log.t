@@ -196,6 +196,38 @@ subtest 'a stream reset before any response logs a null status' => sub {
     $h2->{done}->();
 };
 
+subtest 'a reset and loss of the whole connection log each scope once' => sub {
+    skip_all 'Cpanel::JSON::XS not installed' unless $json_ok;
+    my ($log, @waiting) = ('');
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        if ($scope->{path} eq '/started') {
+            await $send->({type => 'http.response.start', status => 200, headers => []});
+            await $send->({type => 'http.response.body', body => 'piece', more => 1});
+        }
+        push @waiting, $scope->{'pagi.connection'};
+        await $scope->{'pagi.connection'}->end_future;
+    };
+    my $h2 = h2_connection(app => $app, format => 'json', log_ref => \$log);
+    my @ids = map { request($h2, method => 'GET', path => $_) } qw(/reset /started /idle);
+    $h2->{pump}->(sub { @waiting == 3 });
+    is scalar @waiting, 3, 'all active';
+    $h2->{client}->submit_rst_stream($ids[0], H2_CANCEL);
+    $h2->{sock}->syswrite($h2->{client}->mem_send);
+    $h2->{pump}->(sub { length $log });
+    close $h2->{sock};
+    $loop->loop_once(0.01) for 1 .. 10;
+    my $rows = records($log);
+    is scalar @$rows, 3, 'one reset and two socket losses';
+    my %by = map { $_->{path} => $_ } @$rows;
+    for my $path (qw(/reset /started /idle)) {
+        is $by{$path}{disconnect_reason}, 'client_closed', "$path interrupted";
+        is $by{$path}{status}, ($path eq '/started' ? 200 : undef), "$path status";
+    }
+    is $by{'/started'}{size}, 5, 'preserved previous output';
+    $h2->{done}->();
+};
+
 subtest "the server's own 413 refusal is logged" => sub {
     skip_all 'Cpanel::JSON::XS not installed' unless $json_ok;
     my $log = '';

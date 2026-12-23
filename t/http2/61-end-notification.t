@@ -17,12 +17,7 @@ BEGIN {
         or plan(skip_all => 'HTTP/2 not available (Net::HTTP2::nghttp2 0.014+ required)');
 }
 
-# PAGI::Spec::Www 0.7, cancel_on_end, over HTTP/2: the end of an http or an
-# sse scope reaches a pending call. The client resets its stream while the
-# work waits; the call resolves with no value, and the work is already
-# cancelled on the first line after the await. The contract itself is
-# t/cancel-on-end-contract.t; this file checks only that the protocol
-# delivers its end to the method.
+# Resetting a stream wakes only its own subscriber.
 
 use PAGI::Server::Connection;
 use PAGI::Server;
@@ -119,8 +114,8 @@ for my $type ('http', 'sse') {
             my ($scope, $receive, $send) = @_;
             if (($scope->{path} // '') eq '/other') {
                 my $state = $scope->{'pagi.connection'};
-                $obs{other} = $state->cancel_on_end(sub { $sibling });
-                my $bytes = await $obs{other};
+                $obs{other} = $state->end_future;
+                my $bytes = await $sibling;
                 await $send->({type => 'http.response.start', status => 200, headers => []});
                 await $send->({type => 'http.response.body', body => $bytes, more => 0});
                 $obs{finished} = $bytes;
@@ -132,9 +127,11 @@ for my $type ('http', 'sse') {
                 ? { type => 'sse.start', status => 200 }
                 : { type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
             $obs{started} = 1;
-            my $work;
-            my @r = await $conn->cancel_on_end(sub { $work = $loop->delay_future(after => 30) });
-            $obs{seen} = { result => \@r, cancelled => $work->is_cancelled ? 1 : 0,
+            my $work = $loop->delay_future(after => 30);
+            $conn->on_end(sub { $work->cancel });
+            my $ok = eval { await $work; 1 };
+            die $@ unless $ok || $work->is_cancelled;
+            $obs{seen} = { cancelled => $work->is_cancelled ? 1 : 0,
                            connected => $conn->is_connected, reason => $conn->disconnect_reason };
         };
 
@@ -148,8 +145,8 @@ for my $type ('http', 'sse') {
         reset_stream($client, $client_sock, $stream_id);
 
         ok(pump_until(sub { $obs{seen} }), 'the call returned');
-        is($obs{seen}, { result => [], cancelled => 1, connected => 0, reason => 'client_closed' },
-            'no value; the work cancelled on the first line after await; the end reported');
+        is($obs{seen}, { cancelled => 1, connected => 0, reason => 'client_closed' },
+            'private timer cancelled on reset');
         ok !$obs{other}->is_ready && !$sibling->is_ready, 'sibling unaffected';
         $sibling->done('ok') unless $sibling->is_ready;
         ok pump_until(sub { $obs{finished} }), 'sibling completed';

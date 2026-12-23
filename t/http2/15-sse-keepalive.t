@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -402,7 +403,7 @@ my $active_done = 0;   # flips true once the '/active' app coroutine returns
 subtest 'per-stream SSE idle timeout: an idle stream closes without killing an active sibling' => sub {
     $active_done = 0;
     my @log_events;
-    my $idle_object_reason;
+    my ($idle_object_reason, $idle_failure);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         return unless $scope->{type} eq 'sse';
@@ -411,12 +412,10 @@ subtest 'per-stream SSE idle timeout: an idle stream closes without killing an a
         await $send->({ type => 'sse.start', status => 200 });
 
         if ($scope->{path} eq '/idle') {
-            # Sends nothing else -- only the per-stream idle timer (armed at
-            # sse.start) can end this stream. Wait on receive() for the
-            # eventual sse.disconnect it delivers, rather than a fixed
-            # background delay that would outlive the test's own teardown
-            # and get abandoned.
-            await $receive->();
+            # Only this stream's idle timer can wake the parked receive.
+            my $read = $receive->();
+            await Future->wait_all($read);
+            $idle_failure = [($read->failure)[1,2]] if $read->is_failed;
             $idle_object_reason = $scope->{'pagi.connection'}->disconnect_reason;
         }
         elsif ($scope->{path} eq '/active') {
@@ -439,14 +438,8 @@ subtest 'per-stream SSE idle timeout: an idle stream closes without killing an a
         }
     };
 
-    # The idle stream ends via a clean END_STREAM but no sse.close (a bare
-    # abnormal end). The idle timer records its own end_reason
-    # (idle_timeout) BEFORE driving the close, so _h2_on_close attributes
-    # both the queued sse.disconnect event and the connection_state object
-    # to idle_timeout -- and because the object then disagrees with
-    # $client_gone's 'server_error' exclusion, the dispatch wrapper's D12
-    # incomplete-response check never runs for this stream: no error log,
-    # same class as the analogous subtest in t/http2/16-sse-cleanup.t.
+    # The idle timer sends END_STREAM on the wire but records idle_timeout
+    # for the scope. The dispatcher must not blame the app for that close.
     my $server = create_test_server(app => $app, sse_idle_timeout => 0.3,
         logger => sub { push @log_events, $_[0] });
     my ($conn, $stream_io, $client_sock) =
@@ -508,8 +501,9 @@ subtest 'per-stream SSE idle timeout: an idle stream closes without killing an a
     }
     ok($active_done, "active stream's app coroutine returned before teardown");
 
-    is($idle_object_reason, 'idle_timeout',
-        'idle stream\'s pagi.connection agrees with the event: idle_timeout, not server_error');
+    is($idle_object_reason, 'idle_timeout', 'the idle stream records its timeout');
+    is($idle_failure, ['pagi.disconnected', $idle_object_reason],
+        'the failed receive reports the same reason');
 
     my @errors = grep { ($_->{level} // '') eq 'error' } @log_events;
     is(scalar(@errors), 0,
@@ -523,9 +517,7 @@ subtest 'per-stream SSE idle timeout: an idle stream closes without killing an a
 # The idle timer marks the object before it wakes the application
 # ============================================================
 # Www.pod "State Transition Order": the connection object MUST be terminal,
-# with this scope's own token, before the disconnect event resumes a parked
-# receive(). The idle timer therefore records, marks and enqueues in one
-# step rather than leaving the mark to _h2_on_close. The probe below is an
+# with this scope's own token, before a parked receive resumes. This is an
 # await-then-check: everything it reads is read synchronously on the tick
 # that resumed it, so a mark that moved after the wake would show up as an
 # undef reason. The FACTS (reason, detail, is_connected) must be final at the
@@ -545,9 +537,9 @@ subtest 'h2 SSE idle timeout: the object is terminal when the app wakes' => sub 
         $probe{callback_fired} = 0;
         $conn->on_disconnect(sub { $probe{callback_fired} = 1 });
 
-        # Sends nothing further: only the per-stream idle timer can end this
-        # stream, and its sse.disconnect is what resumes this receive().
-        $probe{event}            = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $probe{failure} = [($read->failure)[1,2]] if $read->is_failed;
         $probe{reason_at_wake}   = $conn->disconnect_reason;
         $probe{detail_at_wake}   = $conn->disconnect_detail;
         $probe{fired_at_wake}    = $probe{callback_fired};
@@ -571,8 +563,7 @@ subtest 'h2 SSE idle timeout: the object is terminal when the app wakes' => sub 
     }
 
     ok($probe{done}, 'the parked receive() was resumed by the idle timeout');
-    is($probe{event}{type}, 'sse.disconnect', 'the event that resumed it is sse.disconnect');
-    is($probe{event}{reason}, 'idle_timeout', 'the event names idle_timeout');
+    is($probe{failure}, ['pagi.disconnected', 'idle_timeout'], 'the receive failed with idle_timeout');
     is($probe{reason_at_wake}, 'idle_timeout',
         'disconnect_reason already reads idle_timeout on the tick that resumed the app');
     is($probe{detail_at_wake}, 'no traffic for 0.3s',

@@ -2,7 +2,7 @@
 
 # A file body over HTTP/1.1 whose client leaves while the server is still
 # reading the file. PAGI::Spec's Send Completion Contract: a send pending when
-# the connection ends settles promptly, successfully. The server stops reading
+# the connection ends fails at the next safe point. The server stops reading
 # the file, and says nothing on STDERR about the bytes it no longer writes.
 
 use strict;
@@ -79,7 +79,9 @@ subtest 'a file body whose client leaves settles at once, quietly' => sub {
     close $sock;
 
     ok(pump_until(sub { $obs{settled_at} }, 30), 'the file send settled');
-    ok($obs{ok}, 'it resolved successfully') or diag "error: $obs{error}";
+    ok(!$obs{ok}, 'the interrupted file send failed');
+    is($obs{error}->category, 'pagi.disconnected', 'file send category') if $obs{error};
+    is([$obs{error}->details], [$obs{conn}->disconnect_reason], 'same reason') if $obs{error};
     ok($obs{left_at}, 'the server saw the client leave');
     cmp_ok($obs{settled_at} - ($obs{left_at} // 0), '<', 0.25,
         'it settled promptly once the client had gone');

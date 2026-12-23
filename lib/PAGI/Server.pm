@@ -1266,11 +1266,10 @@ B<CLI:> C<--max-receive-queue 500>
 Maximum number of C<receive()> calls, on one scope, that the server will
 answer with a synthesized disconnect event before failing them instead.
 
-The spec has a scope's disconnect event re-delivered: once
-C<http.disconnect>, C<websocket.disconnect> or C<sse.disconnect> has been
-delivered, a further C<receive()> resolves with that event again, because
-the event reports the scope's terminal state rather than delivering a
-message. An application that loops on C<receive()> without ever checking for
+HTTP and SSE repeat their disconnect event after a clean end.
+After an abnormal end their reads fail with C<pagi.disconnected> and
+do not count against this limit. WebSocket reads repeat the disconnect
+event for either outcome. An application that loops on C<receive()> without ever checking for
 the event therefore never yields: the server answers each call from an
 already-resolved Future, the event loop never turns, and every other
 connection the process is serving is starved.
@@ -1582,9 +1581,10 @@ and trailers included, not just the decoded content.
 A body of undeclared length (chunked on HTTP/1.1, DATA without
 C<content-length> on HTTP/2) can cross the limit after the application has
 already started its response. A started response can never be replaced by a
-second one, so no 413 is written: the scope ends with C<disconnect_reason>
-C<body_too_large>, the application's disconnect event carries the same token,
-one line is logged, and the response is truncated on the wire (RST_STREAM on
+second one, so no 413 is written. The scope ends with C<disconnect_reason>
+C<body_too_large>. HTTP and SSE receives fail with C<pagi.disconnected> and
+C<body_too_large> as the first detail. The server logs one line and truncates
+the response on the wire (RST_STREAM on
 HTTP/2, a close with no terminal framing on HTTP/1.1) so the client sees it as
 incomplete. A streaming endpoint that accepts unknown-length uploads should
 enforce its own per-route limit while reading, so it can report in band
@@ -1886,9 +1886,9 @@ C<request_timeout> applies during active request processing.
 Disconnect a client that has stopped reading. While bytes are waiting to be
 written to a connection, if the client takes none of them for this many
 seconds, the connection is closed at once with the disconnect reason
-C<write_timeout> (L<PAGI::Spec::Www>): an C<http> scope receives
-C<http.disconnect>, an SSE stream ends, and a WebSocket receives
-C<websocket.disconnect> with code C<1006>. One C<warn> line is logged.
+C<write_timeout> (L<PAGI::Spec::Www>). Interrupted sends and HTTP and
+SSE reads fail with C<pagi.disconnected>. A WebSocket receives
+C<websocket.disconnect> with code C<1006> if no peer Close was received.
 
 On HTTP/2 there are two clocks. The connection's is the one above: bytes
 waiting in its write buffer that the client takes none of for this many
@@ -4994,7 +4994,7 @@ sub _serve_paced_sends {
         my $owner = shift @$scopes or next;              # the scope has gone
         my $waits = delete $owner->{_paced_waits} or next;   # settled when it ended
         $self->{_paced_sends}++;
-        PAGI::Server::Connection::_resolve_paced_sends($self, $waits);
+        PAGI::Server::Connection::_wake_io_waiters($self, $waits);
     }
     $self->_serve_paced_sends_soon if @$scopes;
     return;
@@ -5035,7 +5035,7 @@ async sub _run_lifespan_startup {
     my $scope = {
         type => 'lifespan',
         pagi => {
-            version      => '0.6',
+            version      => '0.7',
             spec_version => '0.3',
             is_worker    => $self->{is_worker} // 0,
             worker_num   => $self->{worker_num},  # undef for single-worker, 1-N for multi-worker
@@ -5463,7 +5463,8 @@ sub _compile_access_log_format {
     }
 
     # Resolve preset names
-    if (exists $ACCESS_LOG_PRESETS{$format}) {
+    my $preset = exists $ACCESS_LOG_PRESETS{$format};
+    if ($preset) {
         $format = $ACCESS_LOG_PRESETS{$format};
     }
 
@@ -5533,7 +5534,9 @@ sub _compile_access_log_format {
     # Build a single closure from fragments
     return sub {
         my ($info) = @_;
-        return join('', map { ref $_ ? $_->($info) : $_ } @fragments);
+        my $line = join('', map { ref $_ ? $_->($info) : $_ } @fragments);
+        $line .= " disconnect_reason=$info->{disconnect_reason}" if $preset && $info->{disconnect_reason};
+        return $line;
     };
 }
 
@@ -5560,6 +5563,7 @@ sub _access_log_atom {
         },
         H => sub { 'HTTP/' . ($_[0]->{http_version} // '1.1') },
         s => sub { $_[0]->{status} // '-' },
+        X => sub { $_[0]->{disconnect_reason} // '-' },
         b => sub {
             my $size = $_[0]->{size} // 0;
             $size ? $size : '-';
@@ -5801,6 +5805,14 @@ takes no atoms; see L</access_log_format>.
 =item C<%b> - Response body size in bytes (C<-> if zero)
 
 =item C<%B> - Response body size in bytes (C<0> if zero)
+
+=item C<%X> - Disconnect reason (C<-> for a clean end)
+
+The text presets append C<disconnect_reason=...> on interruption.
+The JSON preset includes C<disconnect_reason> for those requests.
+A request interrupted before response start has no status (C<-> in
+text, C<null> in JSON). The byte count describes server output. It
+cannot establish how many bytes the peer received.
 
 =item C<%d> - Duration in seconds with 3 decimal places (e.g., C<0.123>)
 

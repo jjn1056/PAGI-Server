@@ -80,8 +80,9 @@ my $app = async sub {
         await $send->({ type => 'sse.start', status => 200, headers => [] });
         await $receive->();                              # sse.request, answered at once
         push @sse_log, 'first receive ' . await race_and_lose($receive);
-        my $event = await $receive->();                  # parks until the client leaves
-        push @sse_log, "second receive: $event->{type}";
+        my $read = $receive->();
+        await Future->wait_all($read);
+        push @sse_log, $read->is_failed ? [($read->failure)[1,2]] : $read->get;
         return;
     }
     return unless $type eq 'http';
@@ -221,7 +222,7 @@ subtest 'SSE: a receive after a cancelled one gets the disconnect' => sub {
     $client->submit_rst_stream($sid, 8);         # CANCEL: the client leaves
     flush_client();
     exchange(2, sub { @sse_log == 2 });
-    is(\@sse_log, ['first receive cancelled', 'second receive: sse.disconnect'],
+    is(\@sse_log, ['first receive cancelled', ['pagi.disconnected', 'client_closed']],
         'the later receive got the disconnect');
 };
 

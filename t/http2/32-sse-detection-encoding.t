@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -317,13 +318,15 @@ subtest 'SSE UTF-8 wire encoding: keepalive comment arrives as UTF-8 octets' => 
 
 subtest 'h2 GET-SSE: single empty terminal sse.request event (unchanged)' => sub {
     my $first_event;
-    my $second_event;
+    my $second_failure;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         $first_event = await $receive->();
         await $send->({ type => 'sse.start', status => 200 });
-        $second_event = await $receive->();
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $second_failure = [($read->failure)[1,2]] if $read->is_failed;
     };
 
     my ($conn, $stream_io, $client_sock, $server) = create_h2c_connection(app => $app);
@@ -361,8 +364,8 @@ subtest 'h2 GET-SSE: single empty terminal sse.request event (unchanged)' => sub
         $loop->loop_once(0.1);
     }
 
-    is($second_event->{type}, 'sse.disconnect',
-        'second receive() is sse.disconnect, not a second sse.request');
+    is($second_failure, ['pagi.disconnected', 'client_closed'],
+        'the receive after the final request failed when the connection closed');
 
     $stream_io->close_now;
     $loop->remove($server);
@@ -420,7 +423,7 @@ subtest 'h2 POST-SSE: body delivered complete with truthful more when END_STREAM
 
     # Let the server dispatch the stream and reach the app's first
     # receive() call. Nothing else is queued to send, so with the fix that
-    # call must now be blocked awaiting body_pending -- not yet returned.
+    # call must now be blocked awaiting receive_pending -- not yet returned.
     exchange_frames($client, $client_sock, 10);
     ok(!defined $received_body, 'first receive() has not returned yet -- still awaiting the full body')
         or diag "received_body so far: " . (defined $received_body ? $received_body : '(undef)');
@@ -486,18 +489,17 @@ subtest 'h2 POST-SSE: body already complete before the first receive() call (pin
     $loop->remove($server);
 };
 
-subtest 'h2 POST-SSE: RST_STREAM while first receive() is pending delivers sse.disconnect, not a truncated sse.request' => sub {
-    my $received_event;
-
+subtest 'h2 POST-SSE: RST_STREAM fails the pending first receive without delivering a partial request' => sub {
+    my ($read, $failure, $start_failure);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
-        $received_event = await $receive->();
+        $read = $receive->();
+        await Future->wait_all($read);
+        $failure = [($read->failure)[1,2]] if $read->is_failed;
 
-        # Respond regardless of what came back, like a real app would --
-        # this is what this subtest is pinned on, not the (separate,
-        # pre-existing) dispatcher behavior for an app that returns having
-        # never started a response.
-        eval { await $send->({ type => 'sse.start', status => 200 }) };
+        my $start = $send->({ type => 'sse.start', status => 200 });
+        await Future->wait_all($start);
+        $start_failure = [($start->failure)[1,2]] if $start->is_failed;
     };
 
     my ($conn, $stream_io, $client_sock, $server) = create_h2c_connection(app => $app);
@@ -529,20 +531,14 @@ subtest 'h2 POST-SSE: RST_STREAM while first receive() is pending delivers sse.d
     # Let the server dispatch and reach the app's first pending receive() --
     # only the partial chunk has gone out, so the body is not complete.
     exchange_frames($client, $client_sock, 10);
-    ok(!defined $received_event, 'first receive() has not returned yet -- still awaiting the full body');
+    ok($read && !$read->is_ready, 'first receive is waiting for the full body');
 
-    # Abnormally terminate the stream while the app is still waiting for
-    # the rest of the body. _h2_on_close sets body_complete=1 AND queues
-    # sse.disconnect in the same call, before waking body_pending -- the
-    # queued disconnect must win over falling through to a truncated
-    # terminal sse.request.
     $client->submit_rst_stream($stream_id, H2_CANCEL);
     $client_sock->syswrite($client->mem_send);
     exchange_frames($client, $client_sock, 10);
 
-    is($received_event->{type}, 'sse.disconnect',
-        'app got sse.disconnect, not a truncated sse.request, when the stream was reset mid-body')
-        or diag "received_event: " . (defined $received_event ? "type=$received_event->{type} body=" . ($received_event->{body} // '(undef)') : '(undef)');
+    is($failure, ['pagi.disconnected', 'client_closed'], 'the reset failed the first receive');
+    is($start_failure, ['pagi.disconnected', 'client_closed'], 'a subsequent SSE start also failed');
 
     $stream_io->close_now;
     $loop->remove($server);

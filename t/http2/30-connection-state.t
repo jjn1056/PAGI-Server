@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -197,7 +198,7 @@ our $CANCEL_COMPLETE = 0;
 our $CANCEL_DISCONNECT;
 our $CANCEL_WAITING  = 0;   # app is parked in receive(), no response started
 our $CANCEL_RETURNED = 0;   # app reached its return AFTER the reset
-our $CANCEL_EVENT;          # event type receive() woke with
+our $CANCEL_FAILURE;
 
 our $SWEEP_CS;
 our $SWEEP_COMPLETE = 0;
@@ -294,8 +295,9 @@ my $cancel_before_start_app = async sub {
     $cs->on_disconnect(sub { $H2CS::CANCEL_DISCONNECT = $_[0] });
 
     $H2CS::CANCEL_WAITING = 1;
-    my $e = await $receive->();
-    $H2CS::CANCEL_EVENT    = $e->{type};
+    my $read = $receive->();
+    await Future->wait_all($read);
+    $H2CS::CANCEL_FAILURE = [($read->failure)[1,2]] if $read->is_failed;
     $H2CS::CANCEL_RETURNED = 1;
     return;   # never started a response
 };
@@ -469,7 +471,7 @@ subtest 'h2: client RST before response start synthesizes nothing and logs nothi
     exchange_frames($client, $client_sock, 20);
 
     ok($H2CS::CANCEL_RETURNED, 'app returned after the reset (dispatch wrapper reached)');
-    is($H2CS::CANCEL_EVENT, 'http.disconnect', 'receive() woke with http.disconnect');
+    is($H2CS::CANCEL_FAILURE, ['pagi.disconnected', 'client_closed'], 'receive() failed on reset');
 
     ok(!exists $headers{$stream_id},
         'no synthetic 500 was sent for the cancelled stream');
@@ -721,15 +723,9 @@ subtest 'h2: sse abandoned after sse.start with no sse.close is an incomplete re
         await $send->({ type => 'sse.start', status => 200 });
         await $send->({ type => 'sse.send', data => 'one' });
         await $send->({ type => 'sse.send', data => 'two' });
-        # Parked, deliberately not awaited: it is still outstanding when the
-        # app returns, which is how the scope's disconnect event is observed
-        # on a path the application walked away from. Www.pod "Meaning per
-        # scope", Agreement with disconnect events, makes it a MUST that the
-        # event's reason and the object's disconnect_reason are the same
-        # token. Held in %r because nothing else holds it once the app
-        # returns.
+        # Leave a read outstanding when the app returns without sse.close.
         $r{parked} = $receive->();
-        $r{parked}->on_done(sub { $r{event} = $_[0] });
+        $r{parked}->on_fail(sub { $r{failure} = [@_[1,2]] });
         $r{returned} = 1;
         return;   # no sse.close -- incomplete response (D12)
     };
@@ -765,12 +761,9 @@ subtest 'h2: sse abandoned after sse.start with no sse.close is an incomplete re
     ok(defined $r{disc}, 'on_disconnect fired');
     is($r{disc}[0], 'server_error', 'on_disconnect reason is server_error');
 
-    ok($r{event}, 'the parked receive resolved with the scope disconnect event');
-    is($r{event}{type}, 'sse.disconnect', 'it is an sse.disconnect') if $r{event};
-    is($r{event}{reason}, 'server_error', 'the event reason is server_error') if $r{event};
-    is($r{event}{reason}, $r{cs}->disconnect_reason,
-        'the event reason and the object disconnect_reason are the same token')
-        if $r{event};
+    ok($r{parked}->is_failed, 'the parked receive failed');
+    is($r{failure}, ['pagi.disconnected', $r{cs}->disconnect_reason],
+        'the failure and the connection report the same reason');
 
     my @errors = grep { ($_->{level} // '') eq 'error' } @events;
     is(scalar(@errors), 1, 'exactly one error log line');

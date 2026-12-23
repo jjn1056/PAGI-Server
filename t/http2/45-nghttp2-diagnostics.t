@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -217,8 +218,10 @@ my $parked_app = async sub {
     my ($scope, $receive, $send) = @_;
     my $conn = $scope->{'pagi.connection'};
     my $path = $scope->{path};
-    await $receive->();
+    my $read = $receive->();
+    await Future->wait_all($read);
     $ENDED{$path} = {
+        failure   => $read->is_failed ? [($read->failure)[1,2]] : undef,
         connected => $conn->is_connected,
         reason    => $conn->disconnect_reason,
         detail    => $conn->disconnect_detail,
@@ -247,6 +250,7 @@ subtest 'a frame nghttp2 rejects reaches the scope as a protocol error' => sub {
 
     my $end = $ENDED{'/rejected'} // {};
     is($end->{connected}, 0, 'the scope ended');
+    is($end->{failure}, ['pagi.disconnected', 'protocol_error'], 'the rejected frame failed the receive');
     is($end->{reason}, 'protocol_error', 'the peer broke the protocol, and is named for it');
     like($end->{detail}, qr/WINDOW_UPDATE/,
         'the detail names the frame type nghttp2 rejected');
@@ -301,6 +305,7 @@ subtest 'nghttp2\'s own message reaches the scope that was open' => sub {
     my $end = $ENDED{'/open'};
     if ($end) {
         is($end->{connected}, 0, 'the open scope ended');
+        is($end->{failure}, ['pagi.disconnected', 'protocol_error'], 'the open stream saw the protocol error');
         is($end->{reason}, 'protocol_error', 'as a protocol error');
         # Only the field name is asserted. Net::HTTP2::nghttp2::Session's POD
         # for on_error says nghttp2's wording is free to change between library
@@ -364,7 +369,11 @@ subtest 'a graceful shutdown announces GOAWAY naming the last stream taken up' =
             'and ends it with NO_ERROR -- a shutdown is nobody\'s fault');
     }
 
-    is($ENDED{'/two'}{reason}, 'server_shutdown', 'the scope ends as a shutdown');
+    for my $path (qw(/one /two)) {
+        is($ENDED{$path}{reason}, 'server_shutdown', "$path ends as a shutdown");
+        is($ENDED{$path}{failure}, ['pagi.disconnected', 'server_shutdown'],
+            "the shutdown failed the parked receive on $path");
+    }
 
     # The timeout announces itself and nothing else. A forced close ends its
     # scopes the way the sweep's own passes do, so the applications it wakes
@@ -421,6 +430,7 @@ subtest 'a header nghttp2 tolerated does not turn the peer\'s own GOAWAY into a 
     );
     pump($client, $sock, 30, sub { $ENDED{'/open'} });
 
+    is($ENDED{'/open'}{failure}, ['pagi.disconnected', 'client_closed'], 'the stream saw a peer reset');
     is($conn->{end_reason}, 'client_closed',
         'the peer ended the connection, and the peer is what it is named for');
     unlike($conn->{end_detail} // '', qr/Ignoring/,
@@ -471,6 +481,7 @@ subtest 'a peer\'s GOAWAY still names the ending when it arrived in an earlier f
     );
     pump($client, $sock, 30, sub { defined $conn->{end_reason} });
 
+    is($ENDED{'/open'}{failure}, ['pagi.disconnected', 'client_closed'], 'the stream saw a peer reset');
     is($conn->{end_reason}, 'client_closed',
         'the peer that said goodbye is still what the ending is named for');
     unlike($conn->{end_detail} // '', qr/Ignoring/,

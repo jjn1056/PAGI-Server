@@ -2,9 +2,26 @@
 
 Unreleased
 
-  - WWW 0.7 adds cancel_on_end on each connection. It returns the values
-    of one disposable wait and cancels a pending wait at scope end.
-    Await sends separately so middleware can finish after disconnect.
+  - Breaking change. HTTP, WebSocket and SSE scopes report PAGI Core
+    0.7 and WWW 0.8. Lifespan reports Core 0.7 and Lifespan 0.3.
+    See UPGRADING.md before switching.
+  - An abnormal end fails pending and later HTTP and SSE receives and
+    interrupted sends on all three scope types. The Future category is
+    pagi.disconnected and the first detail is the scope's reason. Late
+    sends fail on a later loop turn. WebSocket receives retain their
+    disconnect events and peer Close metadata.
+  - Queuing a terminal event no longer completes a response early.
+    A peer's HTTP/2 reset interrupts pending HTTP output even with NO_ERROR.
+    Already settled operations keep their results.
+  - Ordinary client departures no longer cause application errors.
+    Independent failures remain visible through cleanup. An interrupted
+    request's access record includes the reason and preserves any status
+    already accepted. Custom text formats can use %X for the reason.
+  - on_disconnect, on_complete and on_end each return a
+    removable registration. Cancelling an end_future or disconnect_future
+    releases its observer promptly.
+  - Breaking change. on_high_water and on_drain return registrations.
+    Make separate calls on the transport instead of chaining them.
 
   - SSE sends preserve an empty data line and an explicit empty id on
     HTTP/1.1 and HTTP/2. An empty id clears the last event ID.

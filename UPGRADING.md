@@ -1,5 +1,86 @@
 # Upgrading PAGI-Server
 
+## Unreleased
+
+### Interrupted reads and writes now fail
+
+HTTP, WebSocket and SSE scopes report Core `0.7` in
+`$scope->{pagi}{version}` and WWW `0.8` in
+`$scope->{pagi}{spec_version}`. Lifespan also reports Core `0.7`
+and keeps its own `spec_version` of `0.3`. The server implements one
+contract. If you use the PAGI-Tools rebuild that requires WWW 0.8,
+upgrade the server and toolkit together. Neither negotiates an older
+protocol at runtime.
+
+A disconnect used to let a reader return normally after receiving part
+of an upload. A producer could keep generating chunks after the server
+had started discarding them. Now the affected `await` throws. The Future
+failure is `($message, 'pagi.disconnected', $reason)`. Match the category
+and first detail. The message is for people.
+
+| Operation | After an abnormal end | After clean completion |
+| --- | --- | --- |
+| HTTP receive | Failed Future | `{ type => 'http.disconnect' }` |
+| SSE receive | Failed Future | `{ type => 'sse.disconnect' }`, including after an HTTP refusal |
+| WebSocket receive | `websocket.disconnect` | `websocket.disconnect` with the peer's Close code and text, or `http.disconnect` after an HTTP refusal |
+| Send on any of these scopes | Failed Future | The existing sequencing and close rules still apply |
+
+**Check upload handlers.** Let the failure reach the code responsible
+for rollback. A clean response can also end the scope before the reader
+has the whole request. Only the final request event establishes that the
+upload is complete. Keep any bytes on that event. Here `$append` returns
+a Future for each chunk.
+
+```perl
+use v5.40;
+use Future::AsyncAwait;
+
+async sub import_body ($receive, $append) {
+    while (1) {
+        my $event = await $receive->();
+        die "Incomplete upload\n" unless $event->{type} eq 'http.request';
+        my $bytes = $event->{body} // '';
+        await $append->($bytes) if length $bytes;
+        return unless $event->{more};
+    }
+}
+```
+
+For POST to an SSE route, check for `sse.request`. Even after the last
+request event a pending or later receive fails on an abnormal end.
+`max_disconnect_receives` limits repeated terminal events only.
+
+**Check producers.** Await each send. A queued or blocked send fails
+as soon as its resources can safely be released. A send attempted after
+the interruption fails on a later turn of the event loop. A settled
+send keeps its result. The peer may already have some or all of a failed
+send's bytes, so retrying can duplicate output. If you issue several
+sends, wait for all of them and inspect each result before propagating
+a failure. Keep a borrowed filehandle open until its send settles.
+
+**Check cleanup.** A failed `await` skips the statements that follow
+it. Run cleanup on both paths and await it. When rethrowing, keep the
+original exception so the category and all details survive. If all you
+need is notice that a scope ended, use `end_future`. It resolves with
+the reason or `undef` on a clean end. For a private subscription that
+can wait indefinitely, register `$conn->on_end(sub { $subscription->stop })`
+to wake its reader. The application still owns the subscription.
+A viewer leaving should not stop a job shared with other viewers.
+
+### Reading the logs
+
+An application failure with category `pagi.disconnected` is quiet only
+when both its first detail and this scope's `disconnect_reason` are
+`client_closed`. The server still reports independent failures such as
+a rollback that dies after the peer leaves. A peer's WebSocket Close
+text is never used to classify a failure.
+
+With access logging enabled, an interrupted request keeps its accepted
+status, even a 200. Before response start the status is `-` in text
+and `null` in JSON. Text presets append `disconnect_reason=...` on
+interruption. JSON includes `disconnect_reason` for these requests.
+In a custom text format, `%X` prints the reason or `-` on a clean end.
+
 ## 0.003000
 
 ### Perl 5.24 is required
@@ -77,12 +158,28 @@ other connections; after `max_disconnect_receives` (default 100) such
 receives now fail. Check for the end event, or set
 `--max-disconnect-receives 0` to restore unbounded re-delivery.
 
-### Cancel an idle read on disconnect
+### Removable callbacks
 
-On HTTP, SSE and WebSocket scopes, use
-`my $item = await $conn->cancel_on_end(sub { $feed->next_item })`
-with an operation you own. Check connection state before sending. Await
-the send and any required cleanup separately. See PAGI::Upgrading for WWW 0.7.
+`on_disconnect`, `on_complete` and `on_end` each return a registration.
+If you ignore the result, your code can stay as it is.
+
+**Breaking change for transport chaining.** `on_high_water` and `on_drain`
+also return registrations. Split a chain like
+`$transport->on_high_water($pause)->on_drain($resume)` into two calls.
+
+```perl
+my $high  = $transport->on_high_water($pause);
+my $drain = $transport->on_drain($resume);
+```
+
+If the source changes before the stream ends, call `$high->remove` and
+`$drain->remove` before registering the replacement.
+
+### Wake an idle subscriber on disconnect
+
+For a subscription you own, use `my $registration = $conn->on_end(sub { $sub->stop })`.
+Call `$registration->remove` when retiring the subscription. The subscription
+decides how to wake its reader. Await cleanup and any outstanding sends.
 
 ### PAGI Www 0.7: sends go out in the order they were called
 

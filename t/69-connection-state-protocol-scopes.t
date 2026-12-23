@@ -164,8 +164,11 @@ subtest 'h1 sse: client drop before start marks client_closed; sse.close is a cl
         await $receive->();                       # sse.request
         if ($scope->{path} eq '/events') {
             $r{parked} = 1;
-            my $ev = await $receive->();
-            $r{event} = $ev; $r{reason} = $c->disconnect_reason; $r{done} = 1;
+            my $read = $receive->();
+            await Future->wait_all($read);
+            $r{failure} = [($read->failure)[1,2]] if $read->is_failed;
+            $r{reason} = $c->disconnect_reason;
+            $r{done} = 1;
             return;
         }
         await $send->({ type => 'sse.start', status => 200, headers => [['content-type', 'text/event-stream']] });
@@ -179,7 +182,7 @@ subtest 'h1 sse: client drop before start marks client_closed; sse.close is a cl
     my $server = create_server($app, logger => sub { push @log_events, $_[0] });
     drive(port => $server->port, request => sse_request($server->port), until => sub { $r{parked} }, close => 1);
     $loop->loop_once(0.05) for 1 .. 20;
-    is($r{event}{type}, 'sse.disconnect', 'sse.disconnect before start');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'receive failed before start');
     is($r{reason}, 'client_closed', 'object agrees');
     is($r{disc}[0], 'client_closed', 'callback');
 
@@ -207,7 +210,7 @@ subtest 'h1 sse: client drop before start marks client_closed; sse.close is a cl
         'the line names the incomplete-response condition') if @errors;
 };
 
-subtest 'h1 sse: abort() after sse.start reports app_abort on both the event and the object' => sub {
+subtest 'h1 sse: abort() after sse.start reports app_abort on both the receive and the object' => sub {
     my %r;
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -217,8 +220,9 @@ subtest 'h1 sse: abort() after sse.start reports app_abort on both the event and
         await $receive->();                       # sse.request
         await $send->({ type => 'sse.start', status => 200 });
         $c->abort('quota exceeded');
-        my $ev = await $receive->();               # settled by abort's own teardown
-        $r{event} = $ev;
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $r{failure} = [($read->failure)[1,2]] if $read->is_failed;
         $r{reason} = $c->disconnect_reason;
         $r{detail} = $c->disconnect_detail;
         $r{done} = 1;
@@ -227,9 +231,7 @@ subtest 'h1 sse: abort() after sse.start reports app_abort on both the event and
     drive(port => $server->port, request => sse_request($server->port), until => sub { $r{done} }, rounds => 80);
     $loop->loop_once(0.05) for 1 .. 10;
     $server->shutdown->get;
-    is($r{event}{type}, 'sse.disconnect', 'sse.disconnect delivered');
-    is($r{event}{reason}, 'app_abort',
-        'event reason agrees with the object (Www.pod "Agreement with disconnect events")');
+    is($r{failure}, ['pagi.disconnected', $r{reason}], 'receive after abort failed with the scope reason');
     is($r{reason}, 'app_abort', 'object disconnect_reason is app_abort');
     is($r{detail}, 'quota exceeded', 'object disconnect_detail carries the app string');
     is($r{cb}[0], 'app_abort', 'on_disconnect token is app_abort');
@@ -238,11 +240,8 @@ subtest 'h1 sse: abort() after sse.start reports app_abort on both the event and
 
 # I3: abort() MUST NOT wait for an in-flight write to drain (Www.pod
 # "Connection Object Interface"). Pattern (small watermarks + a shrunk client
-# receive buffer to park a send quickly) lifted from
-# t/61-pending-io-at-disconnect.t's "websocket: parked send resolves at
-# abrupt disconnect" subtest; here the parked send is resolved by abort()
-# instead of by the client disconnecting, and B6 will extend this subtest.
-subtest 'h1 websocket: abort() while a send is parked on backpressure resolves it and closes now (I3)' => sub {
+# receive buffer to park a send quickly) from t/61-pending-io-at-disconnect.t.
+subtest 'h1 websocket: abort() fails a send parked on backpressure and closes now (I3)' => sub {
     my %obs = (started => 0, completed => 0);
     my $payload = 'w' x 16384;
     my $cs;
@@ -255,8 +254,12 @@ subtest 'h1 websocket: abort() while a send is parked on backpressure resolves i
         await $send->({ type => 'websocket.accept' });
         for my $n (1 .. 400) {
             $obs{started}++;
-            my $ok = eval { await $send->({ type => 'websocket.send', bytes => $payload }); 1 };
-            unless ($ok) { $obs{send_failed} = "$@"; last }
+            my $write = $send->({ type => 'websocket.send', bytes => $payload });
+            await Future->wait_all($write);
+            if ($write->is_failed) {
+                $obs{failure} = [($write->failure)[1,2]];
+                last;
+            }
             $obs{completed}++;
         }
         $obs{app_completed} = 1;
@@ -296,20 +299,15 @@ subtest 'h1 websocket: abort() while a send is parked on backpressure resolves i
         or diag("started=$obs{started} completed=$obs{completed}");
     ok($cs, 'app captured a connection_state');
 
-    $cs->abort('overloaded');   # MUST NOT wait for the parked write to drain
-
-    # The app checks nothing and makes all 400 sends. Each one made after
-    # the abort settles from the loop (PAGI::Spec "Send Completion
-    # Contract"), a turn apiece, so finishing takes about as many turns as
-    # sends remain.
-    my $app_completed = 0;
-    for (1 .. 1000) {
-        $app_completed = 1, last if $obs{app_completed};
+    my $issued = $obs{started};
+    $cs->abort('overloaded');
+    for (1 .. 20) {
+        last if $obs{app_completed};
         $loop->loop_once(0.05);
     }
-    ok($app_completed, 'application completed after abort (parked send resolved, not left hanging)');
-    ok(!$obs{send_failed}, 'the parked send resolved successfully, not failed')
-        or diag("send failed with: $obs{send_failed}");
+    ok($obs{app_completed}, 'application completed after abort');
+    is($obs{started}, $issued, 'the producer stopped at the interrupted write');
+    is($obs{failure}, ['pagi.disconnected', 'app_abort'], 'the parked WebSocket send failed on abort');
 
     # The socket should close within a few more loop turns: close_now, not
     # close_when_empty waiting on a peer (this one) that never reads.

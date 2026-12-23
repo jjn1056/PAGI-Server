@@ -2,8 +2,7 @@
 
 # PAGI::Spec::Www, "Application Left a Response Incomplete": an application
 # that stopped because its client left MUST NOT send the terminal event,
-# since every intermediary in the $send chain still sees it. With
-# cancel_on_end the application sends it only when the work finished.
+# since every intermediary in the $send chain still sees it.
 #
 # A wire-only test cannot see a terminal event sent after the client left:
 # the server discards it. A middleware in front of the application records
@@ -34,7 +33,7 @@ my $streaming_app = async sub {
     await $send->({ type => 'http.response.start', status => 200,
         headers => [['content-type', 'text/plain']], trailers => 1 });
     for my $n (1 .. 3) {
-        await $conn->cancel_on_end(sub { $loop->delay_future(after => 0.3) }) if $n > 1;
+        await $loop->delay_future(after => 0.3) if $n > 1;
         return unless $conn->is_connected;
         await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
     }

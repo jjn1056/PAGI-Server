@@ -1,31 +1,40 @@
 # 02 – Streaming Response with Disconnect Handling
 
-Shows how to:
-- Drain the incoming `http.request` body (if any) before replying.
-- Send multiple `http.response.body` chunks with `more => 1`.
-- Emit `http.response.trailers` when `trailers => 1` was advertised.
-- Watch for `{ type => 'http.disconnect' }` while streaming and stop if the client drops.
+The [handler](app.pl) starts the response immediately. It sends three
+chunks one second apart. The third carries `more => 0`, then the
+handler sends the advertised `x-stream-complete` trailer.
+
+## What if the client leaves?
+
+The handler registers `on_disconnect` to log the departure without reading
+the request body. A client can leave during a one-second pause. The timer
+finishes and the next `await $send->(...)` fails with `pagi.disconnected`.
+The handler stops there, before it can send the trailer.
+
+Each send waits for its middleware too. If an audit fails after the
+client leaves, the caller still sees that error.
 
 ## Quick Start
 
-**1. Start the server:**
+Run from the PAGI-Server root with Perl 5.40 or newer and `Future::IO`
+installed. The example assumes PAGI Core 0.7 and WWW 0.8.
 
 ```bash
-pagi-server --app examples/02-streaming-response/app.pl --port 5000
+perl -Ilib bin/pagi-server --app examples/02-streaming-response/app.pl --port 5000
 ```
 
-**2. Demo with curl:**
+In a second terminal, try a complete response and an early disconnect.
 
 ```bash
-# Watch chunks stream in (one per second)
-curl -N http://localhost:5000/
+# Include headers so the final trailer is visible.
+curl -N -i http://127.0.0.1:5000/
 # => Chunk 1
 # => Chunk 2
 # => Chunk 3
+# => x-stream-complete: 1
 
-# Test disconnect handling - press Ctrl+C during streaming
-curl -N http://localhost:5000/
-# (press Ctrl+C to see server handle disconnect)
+# Press Ctrl+C after Chunk 1. Check the server log for "Client left early".
+curl -N http://127.0.0.1:5000/
 ```
 
 ## Spec References

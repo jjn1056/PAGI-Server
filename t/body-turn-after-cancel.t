@@ -107,9 +107,14 @@ my $app = async sub {
     my ($scope) = @_;
     return await $handler->(@_) if $scope->{type} eq 'lifespan';
     $running++;
-    my $ok = eval { await $handler->(@_); 1 };
+    my $operation = $handler->(@_);
+    await Future->wait_all($operation);
+    if ($operation->is_failed) {
+        my ($message, $category, $reason) = $operation->failure;
+        push @app_log, [$category, $reason];
+    }
     $running--;
-    die $@ unless $ok;
+    return;
 };
 
 my @errors;
@@ -197,7 +202,7 @@ subtest 'body_min_rate: time waited before a cancel still counts' => sub {
         3, [0.6, 'body']);
     done_serving($server);
     like($got, qr{\AHTTP/1\.1 408 }, 'the request times out');
-    is(\@app_log, ['/fold got http.disconnect'], 'the application is told the client is gone');
+    is(\@app_log, [['pagi.disconnected', 'client_timeout']], 'the application is told the client is gone');
 };
 
 subtest 'a receive still waiting keeps the turn with the client' => sub {
@@ -207,7 +212,7 @@ subtest 'a receive still waiting keeps the turn with the client' => sub {
     done_serving($server);
     ok(defined $closed && $closed < 1, 'the idle timer still ends the connection')
         or diag('closed at ' . ($closed // 'never'));
-    is(\@app_log, ['first receive cancelled', 'kept receive got http.disconnect'],
+    is(\@app_log, ['first receive cancelled', ['pagi.disconnected', 'idle_timeout']],
         'the receive still waiting gets the disconnect');
 };
 
@@ -222,7 +227,7 @@ subtest 'body_min_rate: a trickled SSE Content-Length body is too slow, as a chu
     ok(defined $closed && $closed < 1.5, 'the connection is closed')
         or diag('closed at ' . ($closed // 'never'));
     like($got, qr{\AHTTP/1\.1 408 }, 'with a 408');
-    is(\@app_log, ['sse got sse.disconnect'], 'the application is told the client is gone');
+    is(\@app_log, [['pagi.disconnected', 'client_timeout']], 'the application is told the client is gone');
 };
 
 is(\@errors, [], 'no application error was logged');

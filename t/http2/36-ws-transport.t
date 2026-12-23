@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use IO::Async::Loop;
 use IO::Async::Stream;
+use Future;
 use Future::AsyncAwait;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
@@ -588,14 +589,15 @@ subtest 'a parked websocket.send() releases (bounded) when the client RSTs the s
                 push @marks, 'first-done';
 
                 # Second send: queue already at/above the high mark -> parks.
-                # Fire-and-forget so the test can RST the stream while it is
-                # still waiting.
+                # Keep receiving while the second send waits for drain.
                 $f2 = $send->({ type => 'websocket.send', text => ('y' x 10_000) });
                 $f2->on_ready(sub { push @marks, 'released'; });
                 next;
             }
             last if $event->{type} eq 'websocket.disconnect';
         }
+        push @marks, $event->{type};
+        await Future->wait_all($f2) if $f2;
     };
 
     my $server = create_test_server(
@@ -634,6 +636,9 @@ subtest 'a parked websocket.send() releases (bounded) when the client RSTs the s
     }
     ok($saw_released,
         'the parked send released (bounded), instead of hanging forever, once the stream was torn down');
+    ok((grep { $_ eq 'websocket.disconnect' } @marks), 'WebSocket receive retained its disconnect event');
+    is($f2 && $f2->is_failed ? [($f2->failure)[1,2]] : undef,
+        ['pagi.disconnected', 'client_closed'], 'the parked WebSocket send failed on reset');
 
     $stream_io->close_now;
     $loop->remove($server);

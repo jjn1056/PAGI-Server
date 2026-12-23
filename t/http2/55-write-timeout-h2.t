@@ -49,13 +49,27 @@ sub flood_app {
         my $conn = $scope->{'pagi.connection'};
         await $send->({ type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
         my @sent = map { $send->({ type => 'http.response.body', body => 'x' x 65_536, more => 1 }) } 1 .. 128;
-        $seen->{ $scope->{path} }{pending} = grep { !$_->is_ready } @sent;
-        my $event;
-        do { $event = await $receive->() } until $event->{type} =~ /disconnect\z/;
-        $seen->{ $scope->{path} }{reason} = $conn->disconnect_reason;
+        my $result = $seen->{ $scope->{path} } = {};
+        $result->{pending} = grep { !$_->is_ready } @sent;
+        await $receive->();       # GET with no request body
+        my $read = $receive->();
+        await Future->wait_all($read);
+        $result->{reason} = $conn->disconnect_reason;
+        $result->{failure} = [($read->failure)[1,2]] if $read->is_failed;
         await Future->wait_all(@sent);
-        $seen->{ $scope->{path} }{all_resolved} = (grep { $_->is_done } @sent) == @sent ? 1 : 0;
+        $result->{done} = grep { $_->is_done } @sent;
+        $result->{failed} = [map { [($_->failure)[1,2]] } grep { $_->is_failed } @sent];
     };
+}
+
+sub check_timeout {
+    my ($result) = @_;
+    ok($result->{pending} > 0, "$result->{pending} sends were queued");
+    is($result->{reason}, 'write_timeout', 'the application saw write_timeout');
+    my $failure = ['pagi.disconnected', 'write_timeout'];
+    is($result->{failure}, $failure, 'the receive failed with write_timeout');
+    is($result->{failed}, [($failure) x $result->{pending}], 'all pending sends failed with write_timeout');
+    is($result->{done}, 128 - $result->{pending}, 'completed sends stayed successful');
 }
 
 sub h2_open {
@@ -104,10 +118,8 @@ subtest 'a client that stops reading: its stream is reset with write_timeout' =>
     h2_request($h, '/stalled');
     h2_flush($h);
     my $deadline = time + 5;
-    $loop->loop_once(0.01) until exists $seen{'/stalled'}{all_resolved} || time > $deadline;   # reads nothing
-    ok($seen{'/stalled'}{pending} > 0, "$seen{'/stalled'}{pending} sends were queued");
-    is($seen{'/stalled'}{reason}, 'write_timeout', 'the application saw write_timeout');
-    is($seen{'/stalled'}{all_resolved}, 1, 'every pending send resolved');
+    $loop->loop_once(0.01) until exists $seen{'/stalled'}{failed} || time > $deadline;   # reads nothing
+    check_timeout($seen{'/stalled'});
     is(scalar(grep { ($_->{message} // '') =~ /Write timeout \(0\.5s\).*stream/ } @log), 1, 'one warn line names the stream');
     # Read now: the stream was reset (CANCEL, 8).
     my $until = time + 3;
@@ -147,7 +159,7 @@ subtest 'one starved stream is reset while another on the connection carries on'
         }
         h2_flush($h);
     }
-    is($seen{'/starved'}{reason}, 'write_timeout', 'the starved stream was reset with write_timeout');
+    check_timeout($seen{'/starved'});
     ok(!exists $seen{'/moving'}{reason}, 'the other stream was not');
     ok(($h->{bytes}{'/moving'} // 0) > 300_000 && ($h->{bytes}{'/moving'} // 0) < 8_388_608,
         "and kept receiving, slowly ($h->{bytes}{'/moving'} of 8,388,608 bytes in 3s)");

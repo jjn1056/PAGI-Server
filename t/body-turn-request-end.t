@@ -25,15 +25,13 @@ $conn->_end_body_waits;
 is(turn_of($conn), [0, 0], 'the request ends: no turn, no waits');
 
 my $next = $conn->_create_receive({ content_length => 4 })->();
-my $wake = $conn->{receive_pending};
 is(turn_of($conn), [1, 1], 'the next request waiting for its body takes the turn');
 
 $stale->cancel;
 is(turn_of($conn), [1, 1], 'the stale wait settling late leaves that turn alone');
 
 $conn->{buffer} = 'body';
-$conn->{receive_pending} = undef;
-$wake->done;
+$conn->_wake_receive_pending;
 is(turn_of($conn), [0, 0], 'the next request is woken: the application has the turn');
 is($next->get, { type => 'http.request', body => 'body', more => 0 }, 'and gets its body');
 
