@@ -6,7 +6,8 @@ use IO::Async::Stream;
 use Future;
 use Future::AsyncAwait;
 use FindBin;
-use lib "$FindBin::Bin/../../lib";
+use lib "$FindBin::Bin/../../lib", "$FindBin::Bin/../lib";
+use PAGITest::WebSocketMessages ();
 use Socket qw(AF_UNIX SOCK_STREAM);
 
 plan skip_all => "Server integration tests not supported on Windows" if $^O eq 'MSWin32';
@@ -389,6 +390,44 @@ subtest 'Bidirectional text message exchange' => sub {
     is($received_messages[0]{text}, 'Hello WebSocket', 'Server got correct text');
 
     $stream_io->close_now;
+    $loop->remove($server);
+};
+
+# ============================================================
+# Outgoing messages
+# ============================================================
+subtest 'application message bytes are independent of Perl storage' => sub {
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        return unless $scope->{type} eq 'websocket';
+        await $receive->();
+        await $send->({ type => 'websocket.accept' });
+        await PAGITest::WebSocketMessages::send_messages($send);
+    };
+    my ($conn, $stream, $sock, $server) = create_h2_connection(app => $app);
+    my $status;
+    my $wire = '';
+    my $client = create_client(
+        on_header => sub { $status = $_[2] if $_[1] eq ':status'; return 0 },
+        on_data_chunk_recv => sub { $wire .= $_[1]; return 0 },
+    );
+    complete_h2_handshake($client, $sock);
+    $client->submit_request(
+        method => 'CONNECT', path => '/ws', scheme => 'https', authority => 'localhost',
+        headers => [[':protocol', 'websocket'], ['sec-websocket-version', '13']],
+        body => sub { undef },
+    );
+    $sock->syswrite($client->mem_send);
+    for (1..50) {
+        exchange_frames($client, $sock, 1);
+        last if $wire =~ /\x88\x04\x03\xe8\xc3\xa9\z/;
+    }
+    is($status, '200', 'WebSocket accepted');
+    is(unpack('H*', $wire), unpack('H*', PAGITest::WebSocketMessages::expected_wire()),
+        'exact frames in order, including the final Close');
+
+    $stream->close_now;
+    close($sock);
     $loop->remove($server);
 };
 

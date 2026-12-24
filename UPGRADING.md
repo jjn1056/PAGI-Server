@@ -67,6 +67,28 @@ can wait indefinitely, register `$conn->on_end(sub { $subscription->stop })`
 to wake its reader. The application still owns the subscription.
 A viewer leaving should not stop a job shared with other viewers.
 
+### Sending WebSocket messages
+
+Pass characters in `text` and octets in `bytes`. The server now encodes
+text once on both HTTP/1.1 and HTTP/2, regardless of Perl's internal
+UTF-8 flag. Remove any workaround that encodes the text before sending it.
+
+```perl
+await $send->({ type => 'websocket.send', text  => "caf\x{E9}" });  # 63 61 66 C3 A9
+await $send->({ type => 'websocket.send', bytes => "caf\xE9" });    # 63 61 66 E9
+```
+
+For JSON, use an encoder that returns characters, such as
+`JSON::MaybeXS->new(utf8 => 0)->encode($data)`. If you use PAGI-Tools,
+upgrade it with the server. The 0.002002 WebSocket JSON helpers pass
+encoded bytes in `text`. Encoding those bytes again corrupts non-ASCII
+characters and can push a message over the frame size limit, causing
+the send to fail.
+
+A surrogate or a value above U+10FFFF in `text` fails the send Future
+before the server queues a frame. After catching that error you can
+send another message. Valid noncharacters such as U+FFFF pass through.
+
 ### Reading the logs
 
 An application failure with category `pagi.disconnected` is quiet only

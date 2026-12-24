@@ -3036,6 +3036,24 @@ sub _h2_create_websocket_receive {
     };
 }
 
+# Protocol::WebSocket::Frame uses the UTF-8 flag to decide whether to encode.
+# Give it octets for either opcode. The event validator requires exactly one field.
+sub _ws_message_frame {
+    my ($event) = @_;
+    if (defined $event->{text}) {
+        my $bytes = "$event->{text}";
+        # Perl can encode surrogates and values above U+10FFFF. Neither is valid UTF-8.
+        die "websocket.send text contains an invalid Unicode scalar\n"
+            if $bytes =~ /[^\x00-\x{D7FF}\x{E000}-\x{10FFFF}]/;
+        utf8::encode($bytes);
+        return Protocol::WebSocket::Frame->new(type => 'text', buffer => $bytes)->to_bytes;
+    }
+
+    my $bytes = "$event->{bytes}";
+    utf8::downgrade($bytes);
+    return Protocol::WebSocket::Frame->new(type => 'binary', buffer => $bytes)->to_bytes;
+}
+
 sub _h2_create_websocket_send {
     my ($self, $stream_id, $stream_state) = @_;
 
@@ -3246,24 +3264,7 @@ sub _h2_create_websocket_send {
                 return;
             }
 
-            my $frame;
-            if (defined $event->{text}) {
-                $frame = Protocol::WebSocket::Frame->new(
-                    buffer => $event->{text},
-                    type   => 'text',
-                );
-            }
-            elsif (defined $event->{bytes}) {
-                $frame = Protocol::WebSocket::Frame->new(
-                    buffer => $event->{bytes},
-                    type   => 'binary',
-                );
-            }
-            else {
-                return;
-            }
-
-            my $bytes = $frame->to_bytes;
+            my $bytes = _ws_message_frame($event);
 
             # Per-stream backpressure: bound on THIS stream's queue, not the
             # shared TCP buffer (meaningless across multiplexed h2 streams).
@@ -8300,24 +8301,7 @@ sub _create_websocket_send {
             }
             # --- END BACKPRESSURE CHECK ---
 
-            my $frame;
-            if (defined $event->{text}) {
-                $frame = Protocol::WebSocket::Frame->new(
-                    buffer => $event->{text},
-                    type   => 'text',
-                );
-            }
-            elsif (defined $event->{bytes}) {
-                $frame = Protocol::WebSocket::Frame->new(
-                    buffer => $event->{bytes},
-                    type   => 'binary',
-                );
-            }
-            else {
-                return;  # Nothing to send
-            }
-
-            my $bytes = $frame->to_bytes;
+            my $bytes = _ws_message_frame($event);
             $weak_self->_write_out($bytes);
             $weak_self->_notify_transport_write;
             # Counted against the worker's max_sends_per_turn. Written out here, not

@@ -34,7 +34,8 @@ use IO::Socket::INET;
 use Future;
 use Future::AsyncAwait;
 use FindBin;
-use lib "$FindBin::Bin/../lib";
+use lib "$FindBin::Bin/../lib", "$FindBin::Bin/lib";
+use PAGITest::WebSocketMessages ();
 
 use PAGI::Server;
 
@@ -359,6 +360,29 @@ subtest 'server-initiated close, peer silent -> close_code 1006, not the server 
     is($obs->{code},   1006,  'close_code is 1006 -- the peer never replied, never the server 1011');
     is($obs->{reason}, undef, 'close_reason is undef for a peer that never replied');
 
+    $park->done unless $park->is_ready;
+    pump_until(sub { $obs->{app_returned} }, 3);
+    shutdown_server($server);
+};
+
+subtest 'application message bytes are independent of Perl storage' => sub {
+    my ($app, $obs, $park) = build_ws_app(pre_park => \&PAGITest::WebSocketMessages::send_messages);
+    my $server = start_server($app);
+    my $sock = connect_client($server->port);
+    my $got = ws_upgrade($sock);
+    like($got, qr/^HTTP\/1\.1 101/, 'websocket upgrade succeeded');
+
+    # The first read can already include frames after the upgrade headers.
+    pump_until(sub {
+        my $n = sysread($sock, my $buf, 4096);
+        $got .= $buf if $n;
+        return $got =~ /\x88\x04\x03\xe8\xc3\xa9\z/;
+    }, 5);
+    my (undef, $wire) = split /\r\n\r\n/, $got, 2;
+    is(unpack('H*', $wire // ''), unpack('H*', PAGITest::WebSocketMessages::expected_wire()),
+        'exact frames in order, including the final Close');
+
+    close($sock);
     $park->done unless $park->is_ready;
     pump_until(sub { $obs->{app_returned} }, 3);
     shutdown_server($server);
