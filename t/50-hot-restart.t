@@ -4,6 +4,8 @@ use warnings;
 use Test2::V0;
 use POSIX ':sys_wait_h';
 use IO::Socket::INET;
+use IO::Select;
+use Time::HiRes ();
 use File::Temp qw(tempdir);
 use File::Spec;
 use Cwd qw(abs_path);
@@ -62,28 +64,28 @@ sub http_get {
         Proto    => 'tcp',
         Timeout  => $timeout,
     ) or return undef;
-    print $client "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    local $SIG{PIPE} = 'IGNORE';  # A startup probe can lose the connection before writing.
+    print $client "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" or return undef;
+
+    # A listener can accept the probe before a worker is ready to answer.
+    my $reader = IO::Select->new($client);
+    my $deadline = Time::HiRes::time() + $timeout;
     my $resp = '';
-    while (my $line = <$client>) { $resp .= $line; }
-    close $client;
-    return $resp;
+    while (1) {
+        my $left = $deadline - Time::HiRes::time();
+        return undef unless $left > 0 && $reader->can_read($left);
+        my $n = sysread($client, $resp, 8192, length $resp);
+        return undef unless defined $n;
+        return $resp unless $n;
+    }
 }
 
-sub wait_for_port {
+sub wait_until_serving {
     my ($port, $timeout) = @_;
     $timeout //= 10;
     my $start = time();
     while (time() - $start < $timeout) {
-        my $sock = IO::Socket::INET->new(
-            PeerAddr => '127.0.0.1',
-            PeerPort => $port,
-            Proto    => 'tcp',
-            Timeout  => 1,
-        );
-        if ($sock) {
-            close $sock;
-            return 1;
-        }
+        return 1 if (http_get($port, 1) // '') =~ /pid=\d+/;
         select(undef, undef, undef, 0.3);
     }
     return 0;
@@ -170,7 +172,6 @@ subtest 'USR2 hot restart in multi-worker mode' => sub {
             '--workers', 2,
             '--quiet',
             '--heartbeat-timeout', 5,
-            '--no-default-middleware',
             '--no-access-log',
             $app_file,
         ) or POSIX::_exit(1);
@@ -179,7 +180,7 @@ subtest 'USR2 hot restart in multi-worker mode' => sub {
     push @pids_to_cleanup, $master_pid;
 
     # Wait for server to be ready
-    ok(wait_for_port($port, 15), "server started on port $port")
+    ok(wait_until_serving($port, 15), "server started on port $port")
         or do {
             diag "Server did not start; killing master $master_pid";
             kill('TERM', $master_pid);
@@ -201,7 +202,7 @@ subtest 'USR2 hot restart in multi-worker mode' => sub {
     select(undef, undef, undef, 10);
 
     # Verify the port is still accepting connections
-    ok(wait_for_port($port, 5), 'port still accepting connections after restart');
+    ok(wait_until_serving($port, 5), 'port still accepting connections after restart');
 
     # Make another request to get the new worker PID
     my $resp2 = http_get($port);
@@ -253,7 +254,6 @@ subtest 'USR2 in single-worker mode is ignored' => sub {
             '--host', '127.0.0.1',
             '--port', $port,
             '--quiet',
-            '--no-default-middleware',
             '--no-access-log',
             $app_file,
         ) or POSIX::_exit(1);
@@ -261,7 +261,7 @@ subtest 'USR2 in single-worker mode is ignored' => sub {
 
     push @pids_to_cleanup, $server_pid;
 
-    ok(wait_for_port($port, 15), "single-worker server started on port $port")
+    ok(wait_until_serving($port, 15), "single-worker server started on port $port")
         or do {
             diag "Server did not start; killing $server_pid";
             kill('TERM', $server_pid);
@@ -334,7 +334,6 @@ subtest 'two hot restarts in a row' => sub {
             '--workers', 2,
             '--quiet',
             '--heartbeat-timeout', 5,
-            '--no-default-middleware',
             '--no-access-log',
             $app_file,
         ) or POSIX::_exit(1);
@@ -346,7 +345,7 @@ subtest 'two hot restarts in a row' => sub {
         diag "Server log:\n" . <$log_fh>;
     };
 
-    ok(wait_for_port($port, 15), "server started on port $port") or return;
+    ok(wait_until_serving($port, 15), "server started on port $port") or return;
 
     for my $restart (1, 2) {
         my ($worker_before) = (http_get($port) // '') =~ /pid=(\d+)/;

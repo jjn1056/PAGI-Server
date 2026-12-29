@@ -31,9 +31,8 @@ PAGI::Server::Runner - PAGI application loader and server runner
     pagi-server ./app.pl -p 8080
     pagi-server                        # serves current directory (needs PAGI-Tools)
 
-    # With environment modes
-    pagi-server -E development app.pl  # enable Lint middleware
-    pagi-server -E production app.pl   # no auto-middleware
+    # Set the environment before loading the app
+    pagi-server -E staging app.pl
     PAGI_ENV=production pagi-server app.pl
 
     # Programmatic usage
@@ -53,45 +52,29 @@ options are passed through to the server backend.
 
 =head1 ENVIRONMENT MODES
 
-PAGI::Server::Runner supports environment modes similar to Plack's C<-E> flag:
+    pagi-server -E staging --no-access-log hello.pl
 
-=over 4
+C<run> sets C<$ENV{PAGI_ENV}> before loading the application. In this
+example the app sees C<staging> and the server skips the access log.
+Applications choose their own middleware in every environment.
 
-=item development
+C<-E> or C<--env> takes precedence over the runner's C<env> constructor
+argument. If neither is set, the runner uses C<PAGI_ENV> whenever it is
+defined, including an empty string or C<0>. Otherwise it selects
+C<development> when STDIN is a terminal and C<production> when it is not.
 
-Auto-enables L<PAGI::Middleware::Lint> with strict mode to catch
-specification violations early (when PAGI-Tools is installed). This is
-the default when running interactively (TTY detected).
+Environment names are case-sensitive. Only C<production> changes the
+logging defaults. It disables the access log and selects JSON diagnostics
+when L<Cpanel::JSON::XS> is available. Without the encoder, the runner
+uses text and reports the fallback at startup. All other names, including
+C<development>, C<staging> and C<none>, default to text diagnostics and
+an access log on STDERR.
 
-=item production
-
-No middleware is auto-enabled. This is the default when running
-non-interactively (no TTY, e.g., systemd, docker, cron).
-
-=item none
-
-Explicit opt-out of all auto-middleware, regardless of TTY detection.
-
-=back
-
-Production mode also defaults the server's C<log_format> to C<json>, so its
-diagnostics are one JSON object per line on STDERR; C<development> and C<none>
-default it to C<text>. JSON requires L<Cpanel::JSON::XS>; when it is not
-installed, production falls back to C<text> and the startup banner says so.
-C<--log-format> overrides either. See L<PAGI::Server/log_format>.
-
-Mode is determined by (in order of precedence):
-
-    1. -E / --env command line flag
-    2. PAGI_ENV environment variable
-    3. Auto-detection: TTY = development, no TTY = production
-
-After determining the mode, the runner sets C<PAGI_ENV> to the resolved
-value. This allows your application to check C<$ENV{PAGI_ENV}> to know
-what mode it's running in, similar to Plack's C<PLACK_ENV>.
-
-Use C<--no-default-middleware> to disable auto-middleware while keeping
-the mode for other purposes.
+Use C<--access-log FILE> to log requests to a file or C<--no-access-log>
+to turn access logging off. C<--log-format> selects C<text> or C<json>
+for diagnostics. An explicit C<--log-format json> requires the encoder
+and fails at startup if it is missing. Use C<--access-log-format> to
+choose the request format independently. See L<PAGI::Server/log_format>.
 
 =head1 APP LOADING
 
@@ -169,7 +152,6 @@ sub new {
         libs              => $args{libs}              // [],
         modules           => $args{modules}           // [],
         eval              => $args{eval},
-        default_middleware => $args{default_middleware},
 
         # Internal state
         app               => undef,
@@ -196,18 +178,17 @@ via the C<server_options> hashref (see L</load_server>).
     -o, --host HOST     Bind address (default: 127.0.0.1)
     -p, --port PORT     Bind port (default: 5000)
     -s, --server CLASS  Server class (default: PAGI::Server)
-    -E, --env MODE      Environment mode (development, production, none)
+    -E, --env NAME      Set PAGI_ENV before loading the app
     -I, --lib PATH      Add PATH to @INC (repeatable)
     -l, --loop BACKEND  Event loop backend (EV, Epoll, UV, Poll)
     -D, --daemonize     Run as background daemon
-    --access-log FILE   Access log file (default: STDERR)
+    --access-log FILE   Log requests to FILE
     --no-access-log     Disable access logging
     --error-log FILE    Diagnostic log file (default: STDERR)
     --pid FILE          Write PID to file
     --user USER         Run as specified user (after binding)
     --group GROUP       Run as specified group (after binding)
     -q, --quiet         Report errors only (shorthand for --log-level error)
-    --default-middleware  Toggle mode middleware (default: on)
     -v, --version       Show version info
     --help              Show help
 
@@ -303,7 +284,6 @@ sub parse_options {
 
         # Output
         'q|quiet'             => \$opts{quiet},
-        'default-middleware!' => \$opts{default_middleware},
 
         # Help/version
         'help'                => \$opts{help},
@@ -337,8 +317,6 @@ sub parse_options {
     $self->{user}       = $opts{user}       if defined $opts{user};
     $self->{group}      = $opts{group}      if defined $opts{group};
     $self->{quiet}      = $opts{quiet}      if $opts{quiet};
-    $self->{default_middleware} = $opts{default_middleware}
-        if defined $opts{default_middleware};
 
     # Add library paths
     push @{$self->{libs}}, @libs if @libs;
@@ -362,9 +340,8 @@ sub parse_options {
 
     my $mode = $runner->mode;
 
-Returns the current environment mode. Determines mode by checking
-(in order): explicit C<-E> flag, C<PAGI_ENV> environment variable,
-or auto-detection based on TTY.
+Returns the environment name selected by the runner. See
+L</ENVIRONMENT MODES>.
 
 =cut
 
@@ -385,13 +362,7 @@ sub _resolve_mode {
     return -t STDIN ? ('development', 'tty') : ('production', 'no tty');
 }
 
-# One line saying what is running, in which mode, and why that mode. Emitted in
-# production as well as development: confirming that a host did NOT come up in
-# development, wrapping every request in Lint, is worth more than confirming
-# that it did.
-# Facts only the runner knows. They are handed to the server rather than printed
-# here, so startup reads as one aligned block instead of ragged lines from two
-# layers. Runner is not server-agnostic in this iteration; this is the trade.
+# The server includes these runner facts in its startup banner.
 sub _startup_note {
     my ($self, $label, $text) = @_;
     push @{ $self->{_startup_notes} ||= [] }, [$label, $text];
@@ -399,11 +370,10 @@ sub _startup_note {
 }
 
 sub _record_startup_summary {
-    my ($self, $middleware_note) = @_;
+    my ($self) = @_;
 
     my $mode = $self->mode;
     $mode .= " ($self->{_mode_source})" if defined $self->{_mode_source};
-    $mode .= ", $middleware_note"       if defined $middleware_note;
 
     unshift @{ $self->{_startup_notes} ||= [] },
         [serving => $self->{app_spec} // 'unknown'],
@@ -515,38 +485,15 @@ sub load_app {
 
     my $app = $runner->prepare_app;
 
-Loads the app and wraps it with mode-appropriate middleware.
-In development mode (with default_middleware enabled), wraps
-with L<PAGI::Middleware::Lint> if available (requires PAGI-Tools).
+Loads the app, records the startup summary and returns the coderef
+from L</load_app> unchanged.
 
 =cut
 
 sub prepare_app {
     my ($self) = @_;
-
     my $app = $self->load_app;
-
-    # Wrap with mode middleware unless disabled
-    my $use_middleware = $self->{default_middleware} // 1;
-
-    my $middleware_note;
-    if ($self->mode eq 'development') {
-        if (!$use_middleware) {
-            # Worth saying: otherwise Lint's absence looks like a fault.
-            $middleware_note = 'default middleware disabled';
-        }
-        elsif (eval { require PAGI::Middleware::Lint; 1 }) {
-            $app = PAGI::Middleware::Lint->new(strict => 1)->wrap($app);
-            $middleware_note = 'Lint enabled';
-        }
-        else {
-            $middleware_note = 'Lint unavailable -- install PAGI-Tools';
-        }
-    }
-
-    $self->_record_startup_summary($middleware_note);
-
-    $self->{app} = $app;
+    $self->_record_startup_summary;
     return $app;
 }
 
@@ -583,7 +530,6 @@ sub load_server {
     # Get server-specific options (passed from bin/pagi-server or similar)
     my %server_opts = %{$self->{server_options} // {}};
 
-    # Production output is read by log pipelines, development output by people.
     # JSON needs Cpanel::JSON::XS; without it production stays text and says
     # so, where an explicit --log-format json is left for the server to refuse.
     if (!defined $server_opts{log_format}) {
@@ -604,9 +550,7 @@ sub load_server {
     $server_opts{_on_takeover} = sub { $self->_take_pid_file }
         if $self->{pid_file} && $ENV{PAGI_MASTER_PID};
 
-    # Handle access log
-    # Production mode disables logging by default for performance
-    # Use --access-log to explicitly enable in production
+    # An explicit access log setting takes precedence over the environment.
     my $access_log;
     my $disable_log = 0;
 
@@ -623,10 +567,9 @@ sub load_server {
         $access_log->autoflush(1);
     }
     elsif ($self->mode eq 'production') {
-        # Production mode: disable logging by default
         $disable_log = 1;
     }
-    # else: development mode uses server default (STDERR)
+    # Other environments use the server default (STDERR).
 
     # Build server
     # Omit host/port when socket or listen is provided (mutually exclusive)
@@ -700,7 +643,6 @@ sub run {
         return;
     }
 
-    # Prepare app (load + wrap with middleware)
     $self->prepare_app;
 
     # Create server
@@ -858,9 +800,9 @@ Common Options (handled by Runner):
     -o, --host HOST     Bind address (default: 127.0.0.1)
     -p, --port PORT     Bind port (default: 5000)
     -s, --server CLASS  Server class (default: PAGI::Server)
-    -E, --env MODE      Environment mode (development, production, none)
+    -E, --env NAME      Set PAGI_ENV before loading the app
     -l, --loop BACKEND  Event loop backend (EV, Epoll, UV, Poll)
-    --access-log FILE   Access log file (default: STDERR)
+    --access-log FILE   Log requests to FILE
     --no-access-log     Disable access logging
     --error-log FILE    Diagnostic log file (default: STDERR)
     -D, --daemonize     Run as background daemon
@@ -868,14 +810,15 @@ Common Options (handled by Runner):
     --user USER         Run as specified user (after binding)
     --group GROUP       Run as specified group (after binding)
     -q, --quiet         Report errors only (shorthand for --log-level error)
-    --no-default-middleware  Disable mode-based middleware
     -v, --version       Show version info
     --help              Show this help
 
-Environment Modes:
-    development    Auto-enable Lint middleware if PAGI-Tools installed (default if TTY)
-    production     No auto-middleware; JSON log lines (default if no TTY)
-    none           Explicit opt-out of all auto-middleware
+Environment:
+    -E or --env takes precedence over PAGI_ENV. If neither is set, the
+    default is development when STDIN is a terminal and production otherwise.
+    Only "production" disables access logging by default
+    and uses JSON diagnostics if Cpanel::JSON::XS is installed. Other names
+    default to access logging on STDERR and text diagnostics.
 
 App can be:
     Module name:    pagi-server PAGI::App::Directory root=/var/www
@@ -1075,24 +1018,15 @@ __END__
 
 =head1 BREAKING CHANGES
 
-As of version 1.0, PAGI::Server::Runner has been refactored to be server-agnostic:
+The runner no longer adds middleware in development. Configure any
+middleware in your application.
 
-=over 4
-
-=item * Server-specific options are now passed through to the server
-
-=item * The C<prepare_server()> method has been replaced by C<load_server()>
-
-=item * Development mode now auto-enables Lint middleware (when PAGI-Tools is installed)
-
-=back
-
-The CLI interface is unchanged - existing command-line usage continues
-to work as before.
+The runner passes server-specific options through to the server.
+C<load_server()> replaced C<prepare_server()>.
 
 =head1 SEE ALSO
 
-L<PAGI::Server>, L<PAGI::Middleware::Lint>, L<Plack::Runner>
+L<PAGI::Server>, L<Plack::Runner>
 
 =head1 AUTHOR
 

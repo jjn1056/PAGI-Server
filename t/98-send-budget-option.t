@@ -58,7 +58,7 @@ close $app_fh;
 
 sub run_cli {
     my (@flags) = @_;
-    local $ENV{PAGI_ENV} = 'production';   # deterministic mode, no Lint wrap
+    local $ENV{PAGI_ENV} = 'production';   # deterministic mode
     return `$^X -Ilib -I$tlib $pagi_server @flags -s PAGITest::FakeServer $app_file 2>&1`;
 }
 

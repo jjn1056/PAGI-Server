@@ -4,19 +4,14 @@ use Test2::V0;
 
 use PAGI::Server::Runner;
 
-# Starting a server said nothing about what it had loaded, and reported its mode
-# only in development -- so a production box that had silently booted in
-# development, wrapping every request in Lint, looked exactly like one that had
-# not.
-
-# The runner no longer prints these; it hands them to the server, which renders
-# one aligned block. A fresh runner each time, because the notes accumulate.
+# The runner hands the server the startup notes for one aligned block.
+# Use a fresh runner each time because the notes accumulate.
 sub notes_for {
     my (%args) = @_;
     my $runner = PAGI::Server::Runner->new(env => $args{env});
     $runner->{_mode_source} = $args{source};
     $runner->{app_spec}     = $args{app_spec};
-    $runner->_record_startup_summary($args{middleware});
+    $runner->_record_startup_summary;
     return { map { @$_ } @{ $runner->{_startup_notes} || [] } };
 }
 
@@ -39,17 +34,13 @@ subtest 'it says how the mode was decided' => sub {
     }
 };
 
-subtest 'development reports what it added to the stack' => sub {
-    my $with = notes_for(env => 'development', source => 'tty',
-                         app_spec => './app.pl', middleware => 'Lint enabled');
-    is($with->{mode}, 'development (tty), Lint enabled',
-        'so an added wrapper is never a surprise');
-
-    my $without = notes_for(env => 'development', source => 'tty',
-                            app_spec => './app.pl',
-                            middleware => 'default middleware disabled');
-    is($without->{mode}, 'development (tty), default middleware disabled',
-        'and neither is an absent one');
+subtest 'development reports the app and mode source' => sub {
+    my $runner = PAGI::Server::Runner->new(env => 'development', eval => 'sub {}');
+    $runner->{_mode_source} = 'tty';
+    $runner->prepare_app;
+    my %notes = map { @$_ } @{ $runner->{_startup_notes} };
+    is $notes{serving}, '-e', 'inline application';
+    is $notes{mode}, 'development (tty)', 'mode and source only';
 };
 
 subtest 'the mode source survives run() exporting PAGI_ENV' => sub {

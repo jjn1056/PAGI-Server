@@ -81,6 +81,18 @@ and `null` in JSON. Text presets append `disconnect_reason=...` on
 interruption. JSON includes `disconnect_reason` for these requests.
 In a custom text format, `%X` prints the reason or `-` on a clean end.
 
+### Applications choose their middleware
+
+Remove `--default-middleware` and `--no-default-middleware` from launch
+commands and `default_middleware` from runner constructor arguments.
+If you relied on automatic linting in development, add
+`PAGI::Middleware::Lint` to your application explicitly.
+
+Choose the environment name your application expects. You can keep
+`-E none` as an ordinary name. Switching to `-E production` disables
+the access log by default and changes the diagnostic format when JSON
+is available.
+
 ## 0.003000
 
 ### Perl 5.24 is required
@@ -90,12 +102,15 @@ built on, requires 5.20, and 5.24 is where Future::AsyncAwait passes a cancel
 on to what an `async sub` awaits. See "Perl version support" in
 [PAGI](https://metacpan.org/pod/PAGI) for why, and for the support horizon.
 
-### Production logs are JSON
+### Production logs default to JSON when available
 
-In production mode (`--env production`, `PAGI_ENV=production`, or no
-terminal on STDIN) `pagi-server` writes its diagnostics to STDERR as JSON
-lines instead of text. Development mode, and `PAGI::Server->new` used
-directly, still default to text.
+`pagi-server` uses `--env` or `-E` first, then `PAGI_ENV`. Only when
+both are absent does it check STDIN. A terminal selects `development`
+and other input selects `production`.
+
+In `production`, `pagi-server` writes JSON lines to STDERR when
+Cpanel::JSON::XS is installed. Other environments and direct calls to
+`PAGI::Server->new` default to text.
 
 Before (text):
 
@@ -109,10 +124,11 @@ After (one JSON object per line; a worker's lines also carry `worker`):
 {"time":"2026-10-01T22:25:20.892Z","level":"info","category":"PAGI::Server","message":"Worker 2 started","pid":74739}
 ```
 
-**To keep text:** pass `--log-format text`. JSON needs Cpanel::JSON::XS
-(recommended, not required); without it production falls back to text and
-the startup banner says so. An enabled access log (`--access-log FILE`) in
-production is JSON too; `--access-log-format` overrides it.
+Use `--log-format text` to keep text. Without Cpanel::JSON::XS the
+production default falls back to text and the startup banner says so.
+An explicit `--log-format json` fails without the encoder. If you enable
+the access log with `--access-log FILE`, it defaults to JSON when
+diagnostics use JSON. Override it with `--access-log-format`.
 
 ### PAGI Www 0.6: refusals, SSE endings, WebSocket closes
 

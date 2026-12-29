@@ -128,7 +128,7 @@ sub start_server {
         $ENV{$_} = $args{env}{$_} for keys %{ $args{env} || {} };
         $args{before}->() if $args{before};
         exec($^X, '-Ilib', $bin, @{ $args{argv} },
-            '--log-level', 'info', '--no-default-middleware', '--no-access-log', $args{app})
+            '--log-level', 'info', '--no-access-log', $args{app})
             or POSIX::_exit(1);
     }
     push @groups, $pid;
@@ -145,7 +145,8 @@ sub connect_to {
 sub get {
     my ($where, $path) = @_;
     my $client = connect_to($where) or return undef;
-    print $client "GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    local $SIG{PIPE} = 'IGNORE';  # A startup probe can lose the connection before writing.
+    print $client "GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" or return undef;
     my $response = do { local $/; <$client> };
     close $client;
     return undef unless defined $response && $response =~ /\r\n\r\n(.*)\z/s;

@@ -82,7 +82,8 @@ sub get {
     my ($port) = @_;
     my $client = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Timeout => 5)
         or return undef;
-    print $client "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    local $SIG{PIPE} = 'IGNORE';  # A startup probe can lose the connection before writing.
+    print $client "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" or return undef;
     my $response = do { local $/; <$client> };
     close $client;
     return undef unless defined $response && $response =~ /\r\n\r\n(.*)\z/s;
@@ -104,7 +105,7 @@ sub start_server {
         open STDERR, '>&STDOUT' or POSIX::_exit(1);
         exec($^X, '-Ilib', $bin, '--host', '127.0.0.1', '--port', $port, '--workers', 2,
             '--pid', $pid_file, '--heartbeat-timeout', 5, @extra,
-            '--log-level', 'info', '--no-default-middleware', '--no-access-log', $app)
+            '--log-level', 'info', '--no-access-log', $app)
             or POSIX::_exit(1);
     }
     push @groups, $pid;

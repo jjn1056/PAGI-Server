@@ -54,12 +54,8 @@ on 'test' => sub {
     requires 'Time::HiRes', '1.9764';  # Core module, for timing-sensitive tests
     requires 'Test::TempDir::Tiny', '0.018';  # kept when a test fails, for inspection
 
-    # No test here loads PAGI-Tools: the toolkit's behavior on a real server is
-    # tested in PAGI-Tools' t/integration/. PAGI::Server::Runner's defaults
-    # still name PAGI-Tools modules at run time (PAGI::App::Directory as the
-    # default app, PAGI::Middleware::Lint in development), so its tests load a
-    # fixture app (t/lib/PAGITest/RunnerApp.pm) or an inline stand-in, and
-    # disable the default middleware.
+    # Runner tests supply their own apps. The default directory app
+    # (PAGI::App::Directory) lives in the optional PAGI-Tools distribution.
 };
 
 # Development
