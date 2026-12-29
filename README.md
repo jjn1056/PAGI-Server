@@ -146,8 +146,8 @@ pagi-server ./app.pl
 # Multi-worker, custom port
 pagi-server --workers 4 --port 8080 ./app.pl
 
-# Development mode (auto-enables Lint middleware when PAGI-Tools is installed)
-pagi-server -E development ./app.pl
+# Set PAGI_ENV before loading the app
+pagi-server -E staging --no-access-log ./app.pl
 
 # HTTPS
 pagi-server --ssl-cert cert.pem --ssl-key key.pem ./app.pl
@@ -219,10 +219,11 @@ other viewers carry on.
 ## Relationship to PAGI and PAGI-Tools
 
 PAGI-Server has **no runtime dependency** on other PAGI distributions — the
-application runner (`PAGI::Server::Runner`) ships here. The framework-level
-toolkit (routers, endpoints, middleware such as `PAGI::Middleware::Lint`, and
-the `PAGI::App::*` apps) lives in the separate **PAGI-Tools** distribution and
-is used only when present. The specification itself lives in the
+application runner (`PAGI::Server::Runner`) ships here. Applications
+choose their own middleware. **PAGI-Tools** provides routers, endpoints,
+middleware and apps. Running `pagi-server` without an app uses
+`PAGI::App::Directory` from PAGI-Tools to serve the current directory.
+The specification itself lives in the
 [**PAGI**](https://github.com/jjn1056/pagi) distribution.
 
 This distribution was split out of the PAGI distribution; its git history is

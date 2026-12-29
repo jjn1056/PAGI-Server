@@ -181,9 +181,8 @@ pagi-server - PAGI application server
     # Run a PAGI app file
     pagi-server ./app.pl
 
-    # With environment modes
-    pagi-server -E development app.pl  # Lint middleware enabled
-    pagi-server -E production app.pl   # No auto-middleware
+    # Set PAGI_ENV for the application
+    pagi-server -E staging app.pl
 
     # With options
     pagi-server -p 8080 PAGI::App::Directory root=/var/www
@@ -197,43 +196,10 @@ and L<PAGI::Server> as the default server backend.
 
 =head1 ENVIRONMENT MODES
 
-pagi-server supports environment modes similar to Plack's C<-E> flag:
-
-=over 4
-
-=item B<development>
-
-Auto-enables L<PAGI::Middleware::Lint> with strict mode. This catches
-specification violations early and provides helpful error messages. Lint lives
-in the C<PAGI-Tools> distribution, so it is applied only when PAGI-Tools is
-installed; otherwise pagi-server prints a reminder to install it and runs
-without it.
-
-This is the B<default when running interactively> (TTY detected).
-
-=item B<production>
-
-No middleware is auto-enabled, and access logging is disabled for maximum
-performance. Use C<--access-log FILE> to enable logging in production.
-
-This is the B<default when running non-interactively> (no TTY, e.g.,
-systemd, docker, cron).
-
-=item B<none>
-
-Explicit opt-out of all auto-middleware, regardless of TTY detection.
-
-=back
-
-Mode is determined by (in order of precedence):
-
-    1. -E / --env command line flag
-    2. PAGI_ENV environment variable
-    3. Auto-detection: TTY = development, no TTY = production
-
-After determining the mode, C<pagi-server> sets C<PAGI_ENV> to the resolved
-value. Your app can check C<$ENV{PAGI_ENV}> to know what mode it's running
-in, similar to Plack's C<PLACK_ENV>.
+C<pagi-server> sets C<PAGI_ENV> before loading your application. Choose
+any name with C<-E> or C<--env>. The application chooses its middleware.
+See L<PAGI::Server::Runner/ENVIRONMENT MODES> for the defaults and
+logging options.
 
 =head1 OPTIONS
 
@@ -289,9 +255,9 @@ Bind port (default: 5000)
 Server class to use (default: PAGI::Server). Reserved for future use
 with pluggable server backends.
 
-=item B<-E>, B<--env> MODE
+=item B<-E>, B<--env> NAME
 
-Environment mode: development, production, or none.
+Set the environment name, overriding C<PAGI_ENV>.
 
 =item B<-l>, B<--loop> BACKEND
 
@@ -299,7 +265,8 @@ Event loop backend (Poll, EV, Epoll, UV). Default is auto-detect.
 
 =item B<--access-log> FILE
 
-Path to access log file (default: STDERR)
+Log requests to FILE. By default access logging is off in C<production>
+and goes to STDERR in other environments.
 
 =item B<--no-access-log>
 
@@ -325,10 +292,6 @@ After binding, drop privileges to run as GROUP.
 
 Report errors only: shorthand for C<--log-level error>. An explicit
 C<--log-level> wins over it.
-
-=item B<--no-default-middleware>
-
-Disable auto-middleware even in development mode.
 
 =item B<-v>, B<--version>
 
@@ -419,12 +382,11 @@ Log verbosity: debug, info, warn, error (default: info)
 
 =item B<--log-format> FORMAT
 
-Diagnostic format: C<text> or C<json> (default: C<json> in production,
-C<text> in development). C<json> writes one JSON object per line on STDERR,
-and also makes C<json> the default access-log format. C<json> requires
-L<Cpanel::JSON::XS>: without it, C<--log-format json> refuses to start, and
-production mode falls back to C<text> with a note in the startup banner. See
-L<PAGI::Server/log_format>.
+Choose C<text> or C<json> for diagnostics. The default is C<text>
+except in C<production>, where it is C<json> if L<Cpanel::JSON::XS>
+is available. Without the encoder, production falls back to text with
+a startup note. An explicit C<--log-format json> requires the encoder
+and fails to start without it. See L<PAGI::Server/log_format>.
 
 =item B<-b>, B<--listener-backlog> NUM
 
@@ -524,9 +486,8 @@ Sync file read threshold in bytes (default: 65536)
 
 =item B<--access-log-format> FORMAT
 
-Access log format string or preset name (default: C<json> when the
-diagnostics are JSON -- production, or C<--log-format json> -- otherwise
-C<clf>).
+Access log format string or preset name. The default is C<json> when
+diagnostics are JSON and C<clf> otherwise.
 
 Preset names: C<clf>, C<combined>, C<common>, C<tiny>, C<json>.
 
@@ -618,7 +579,7 @@ Ignored in single-worker mode (logs a warning).
 
 =head1 EXAMPLES
 
-    # Development (auto-detected from TTY)
+    # Use the inherited environment or the default for STDIN
     pagi-server ./app.pl
 
     # Explicit production mode
@@ -652,7 +613,9 @@ Ignored in single-worker mode (logs a warning).
 
 =item B<PAGI_ENV>
 
-Default environment mode if C<-E> is not specified and no TTY detected.
+Used when neither C<-E> nor C<--env> is given. If C<PAGI_ENV> is also
+unset, the default is C<development> when STDIN is a terminal and
+C<production> otherwise.
 
 =item B<IO_ASYNC_LOOP>
 
@@ -683,7 +646,7 @@ for details.
 
 =head1 SEE ALSO
 
-L<PAGI::Server::Runner>, L<PAGI::Server>, L<PAGI::Middleware::Lint>, L<Future::IO>
+L<PAGI::Server::Runner>, L<PAGI::Server>, L<Future::IO>
 
 =head1 AUTHOR
 

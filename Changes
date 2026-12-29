@@ -2,6 +2,10 @@
 
 Unreleased
 
+  - The runner leaves middleware to the application in every environment.
+    Remove --default-middleware, --no-default-middleware and the
+    default_middleware constructor option. Add any linting explicitly.
+    Environment names and logging defaults are unchanged.
   - Breaking change. HTTP, WebSocket and SSE scopes report PAGI Core
     0.7 and WWW 0.8. Lifespan reports Core 0.7 and Lifespan 0.3.
     See UPGRADING.md before switching.

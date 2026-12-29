@@ -93,7 +93,7 @@ subtest "configure(lifespan_startup_timeout => 0) is rejected with the same mess
 
 subtest "bin/pagi-server --lifespan off exits nonzero with the spec-forbids message" => sub {
     my $pagi_server = "$FindBin::Bin/../bin/pagi-server";
-    local $ENV{PAGI_ENV} = 'production';   # deterministic mode, no Lint wrap
+    local $ENV{PAGI_ENV} = 'production';   # deterministic mode
     my $out = `$^X -I$FindBin::Bin/../lib $pagi_server --lifespan off --port 0 -e "sub { }" 2>&1`;
     my $exit_code = $? >> 8;
 

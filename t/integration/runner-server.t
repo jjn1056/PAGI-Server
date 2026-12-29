@@ -13,8 +13,7 @@
 #
 # PAGI::Server::Runner ships in this distribution. The module application
 # these tests load is the fixture PAGITest::RunnerApp (t/lib), so they need
-# nothing from PAGI-Tools; default_middleware => 0 keeps development mode from
-# reaching for PAGI-Tools' Lint.
+# nothing from PAGI-Tools.
 # =============================================================================
 
 use strict;
@@ -60,7 +59,6 @@ subtest 'integration: server responds to requests' => sub {
 
     my $runner = PAGI::Server::Runner->new(port => 0, quiet => 1);
     $runner->{app_spec} = "$FindBin::Bin/../../examples/01-hello-http/app.pl";
-    $runner->{default_middleware} = 0;  # Disable Lint for test
     $runner->prepare_app;
     my $server = $runner->load_server;
 
@@ -90,7 +88,7 @@ subtest 'integration: server responds to requests' => sub {
 subtest 'integration: module-based app serves requests' => sub {
     my $loop = IO::Async::Loop->new;
 
-    my $runner = PAGI::Server::Runner->new(port => 0, quiet => 1, default_middleware => 0);
+    my $runner = PAGI::Server::Runner->new(port => 0, quiet => 1);
     $runner->{argv} = ['PAGITest::RunnerApp', 'greeting=Hello from a module app'];
     $runner->prepare_app;
     my $server = $runner->load_server;
@@ -124,7 +122,6 @@ subtest 'integration: module-based app serves requests' => sub {
 subtest 'SSL options validation' => sub {
     my $runner = PAGI::Server::Runner->new(
         quiet              => 1,
-        default_middleware => 0,
         server_options     => {
             ssl => { cert_file => '/nonexistent/cert.pem', key_file => '/nonexistent/key.pem' },
         },
@@ -150,7 +147,6 @@ subtest 'load_server with socket option omits host/port (PAGI::Server introspect
     my $socket_path = File::Temp::tmpnam() . '.sock';
     my $runner = PAGI::Server::Runner->new(
         quiet              => 1,
-        default_middleware => 0,
         server_options     => { socket => $socket_path },
     );
     $runner->{argv} = ['PAGITest::RunnerApp'];
@@ -172,7 +168,6 @@ subtest 'load_server with listen option omits host/port (PAGI::Server introspect
     my $socket_path = File::Temp::tmpnam() . '.sock';
     my $runner = PAGI::Server::Runner->new(
         quiet              => 1,
-        default_middleware => 0,
         server_options     => {
             listen => [
                 { host => '127.0.0.1', port => 0 },
@@ -215,7 +210,6 @@ subtest 'PID file with actual server process' => sub {
             pid_file => $pid_file,
         );
         $runner->{app_spec} = "$FindBin::Bin/../../examples/01-hello-http/app.pl";
-        $runner->{default_middleware} = 0;  # Disable Lint for test
         $runner->prepare_app;
 
         # Write PID file before running

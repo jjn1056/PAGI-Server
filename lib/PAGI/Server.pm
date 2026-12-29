@@ -971,7 +971,7 @@ Custom format strings use Apache-style atoms. See L</ACCESS LOG FORMAT>.
 =item log_format => 'text' | 'json'
 
 The shape of the server's diagnostics. Default: C<'text'>. C<pagi-server>
-chooses by mode instead: C<json> in production, C<text> in development (see
+chooses by mode instead: C<json> in production, C<text> otherwise (see
 L<PAGI::Server::Runner>).
 
 B<C<json> requires L<Cpanel::JSON::XS>.> A JSON line is written for every

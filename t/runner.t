@@ -165,7 +165,7 @@ APP
 
     my $runner = PAGI::Server::Runner->new;
     $runner->{app_spec} = $app_file;
-    my $app = $runner->load_app;
+    my $app = $runner->prepare_app;
 
     ok(ref $app eq 'CODE', 'file provider is normalized to a coderef');
     no warnings 'once';
@@ -543,12 +543,29 @@ subtest 'remaining args go to argv' => sub {
     is($runner->{argv}[1], 'root=/tmp', 'app arg in argv');
 };
 
-# Test 27: --no-default-middleware flag
-subtest '--no-default-middleware flag' => sub {
-    my $runner = PAGI::Server::Runner->new;
-    $runner->parse_options('--no-default-middleware', 'app.pl');
+subtest 'development passes the loaded app to the server unchanged' => sub {
+    our $native;
+    local $native = sub { };
+    my $attempts = 0;
+    local @INC = (sub {
+        return unless $_[1] eq 'PAGI/Middleware/Lint.pm';
+        ++$attempts;
+        die "Lint unavailable\n";
+    }, @INC);
+    local $INC{'PAGI/Middleware/Lint.pm'};
+    delete $INC{'PAGI/Middleware/Lint.pm'};
 
-    is($runner->{default_middleware}, 0, '--no-default-middleware sets to 0');
+    for my $installed (0, 1) {
+        $INC{'PAGI/Middleware/Lint.pm'} = __FILE__ if $installed;
+        no warnings 'once';
+        local *PAGI::Middleware::Lint::new = sub { die "unexpected Lint construction\n" };
+        my $runner = PAGI::Server::Runner->new(
+            env => 'development', eval => '$main::native', server => 'PAGITest::FakeServer',
+        );
+        is $runner->prepare_app, exact_ref($native), 'prepare_app returns the same app';
+        is $runner->load_server->{options}{app}, exact_ref($native), 'server receives the same app';
+        is $attempts, 0, 'no Lint lookup' unless $installed;
+    }
 };
 
 # Test 28: -e inline code
@@ -619,30 +636,41 @@ subtest '-e error handling' => sub {
     );
 };
 
-# Test 32: PAGI_ENV is exported after mode resolution
-subtest 'PAGI_ENV exported after mode resolution' => sub {
-    # Clear PAGI_ENV first
-    local $ENV{PAGI_ENV};
+subtest 'run exports the selected environment before loading the app' => sub {
+    our $seen;
+    for my $case (
+        ['production', ['-E', 'staging'],        'staging',     '--env'],
+        ['qa',         ['--env', 'development'], 'development', '--env'],
+        ['QA-Blue',    [],                       'QA-Blue',     'PAGI_ENV'],
+        ['0',          [],                       '0',           'PAGI_ENV'],
+        ['',           [],                       '',            'PAGI_ENV'],
+        [undef,        [], -t STDIN ? ('development', 'tty') : ('production', 'no tty')],
+    ) {
+        my ($inherited, $args, $name, $source) = @$case;
+        local $ENV{PAGI_ENV} = $inherited;
+        delete $ENV{PAGI_ENV} unless defined $inherited;
+        local $seen;
+        my $runner = PAGI::Server::Runner->new(server => 'PAGITest::FakeServer');
+        {
+            open my $fh, '>', \my $out or die "Cannot open scalar handle: $!";
+            local *STDOUT = $fh;
+            $runner->run(@$args, '-e', '$main::seen = $ENV{PAGI_ENV}; sub {}');
+        }
+        my %notes = map { @$_ } @{$runner->{_startup_notes}};
+        is($seen, $name, "app sees '$name' from $source");
+        is($notes{mode}, "$name ($source)", "startup reports '$name' and its source");
+    }
+};
 
-    # Simulate what run() does: parse options then set PAGI_ENV
-    my $runner = PAGI::Server::Runner->new;
-    $runner->parse_options('-E', 'production', 'app.pl');
-
-    # This is what run() does after parse_options
-    $ENV{PAGI_ENV} = $runner->mode;
-
-    is($ENV{PAGI_ENV}, 'production', 'PAGI_ENV set to resolved mode');
-
-    # Test with TTY auto-detection (no -E flag)
-    delete $ENV{PAGI_ENV};
-    my $runner2 = PAGI::Server::Runner->new;
-    $runner2->parse_options('app.pl');
-    $ENV{PAGI_ENV} = $runner2->mode;
-
-    # Should be development (if TTY) or production (if not)
-    # In test environment, this depends on how tests are run
-    ok(defined $ENV{PAGI_ENV}, 'PAGI_ENV set even with auto-detection');
-    like($ENV{PAGI_ENV}, qr/^(development|production)$/, 'PAGI_ENV is valid mode');
+subtest 'help explains environment selection' => sub {
+    my $help = '';
+    {
+        open my $fh, '>', \$help or die "Cannot open scalar handle: $!";
+        local *STDOUT = $fh;
+        PAGI::Server::Runner->new->_show_help;
+    }
+    like($help, qr/PAGI_ENV/, 'names the inherited variable');
+    unlike($help, qr/Lint|default-middleware|\bnone\b/, 'no middleware or special opt-out mode');
 };
 
 # Test: Runner accepts server_options hashref
