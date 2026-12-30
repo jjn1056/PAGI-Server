@@ -27,6 +27,10 @@ Unreleased
   - Breaking change. on_high_water and on_drain return registrations.
     Make separate calls on the transport instead of chaining them.
 
+  - WebSocket sends on HTTP/1.1 and HTTP/2 encode text once and preserve
+    binary octets regardless of Perl's UTF-8 flag. Surrogates and values
+    above U+10FFFF fail the send Future. Upgrade PAGI-Tools alongside
+    the server to avoid double encoding JSON from older helpers.
   - SSE sends preserve an empty data line and an explicit empty id on
     HTTP/1.1 and HTTP/2. An empty id clears the last event ID.
 
