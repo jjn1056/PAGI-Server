@@ -9,6 +9,16 @@ use Carp qw(croak);
 use Scalar::Util ();
 use Encode ();
 
+# Explicit opt-in. A missing or incompatible requested build is a startup
+# error, so an unavailable accelerator is visible to the operator.
+use constant HEADER_XS => do {
+    if (($ENV{PAGI_SERVER_XS} // '') eq '1') {
+        require PAGI::Server::XS;
+        PAGI::Server::XS->VERSION('0.002');
+        1;
+    } else { 0 }
+};
+
 # --- Primitive shape checks (anchored; undef and refs are always false) ---
 
 sub _is_nonneg_int {
@@ -224,8 +234,13 @@ sub _validate_http_response_start {
     # headers must be a valid tuple list if present, with at most one
     # decimal content-length
     if (exists $event->{headers} && defined $event->{headers}) {
-        validate_headers($event->{headers}, 'http.response.start');
-        _check_content_length($event->{headers}, 'http.response.start');
+        # XS only certifies valid ordinary tuples. Perl owns diagnostics
+        # and their priority, including shape errors before framing errors.
+        my $headers = $event->{headers};
+        unless (HEADER_XS && PAGI::Server::XS::_valid_start($headers)) {
+            validate_headers($headers, 'http.response.start');
+            _check_content_length($event->{headers}, 'http.response.start');
+        }
     }
 
     # trailers must be 0 or 1 if present

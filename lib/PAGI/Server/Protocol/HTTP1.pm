@@ -279,6 +279,8 @@ sub _incomplete_head {
     return (undef, 0);
 }
 
+sub _bad_request { return { error => 400, message => 'Bad Request' } }
+
 sub parse_request {
     my ($self, $buffer_ref) = @_;
 
@@ -300,12 +302,11 @@ sub parse_request {
     }
 
     my $ret = $header_end + 4;
-    my $bad = { error => 400, message => 'Bad Request' };
 
     # The head as sent: the request line, then one field per line.
     my @lines = split /\r\n/, substr($buffer, 0, $header_end);
     my ($method, $raw_uri, $minor) = (shift(@lines) // '') =~ $REQUEST_LINE
-        or return ($bad, $ret);
+        or return (_bad_request(), $ret);
     my $http_version = "1.$minor";
 
     # Field lines in order, names lowercased and otherwise as sent: a name
@@ -317,19 +318,19 @@ sub parse_request {
     my @fields;
     for my $line (@lines) {
         # A field value holds no control character but HTAB (RFC 9110 5.5).
-        return ($bad, $ret) if $line =~ tr/\x00-\x08\x0a-\x1f\x7f//;
+        return (_bad_request(), $ret) if $line =~ tr/\x00-\x08\x0a-\x1f\x7f//;
         my $first = substr($line, 0, 1);
         if ($first eq ' ' || $first eq "\t") {
-            return ($bad, $ret) unless @fields;
+            return (_bad_request(), $ret) unless @fields;
             $line =~ s/\A[ \t]+//;
             $line =~ s/[ \t]+\z//;
             $fields[-1][1] .= " $line";
             next;
         }
         my $colon = index($line, ':');
-        return ($bad, $ret) if $colon < 1;
+        return (_bad_request(), $ret) if $colon < 1;
         my $name = substr($line, 0, $colon);
-        return ($bad, $ret) if $name =~ tr/!#$%&'*+.^_`|~0-9A-Za-z-//c;
+        return (_bad_request(), $ret) if $name =~ tr/!#$%&'*+.^_`|~0-9A-Za-z-//c;
         $name = lc $name;
         # The value without the optional whitespace around it.
         my ($start, $end) = ($colon + 1, length $line);
@@ -337,7 +338,7 @@ sub parse_request {
         if ($end > $start && (substr($line, $end - 1, 1) eq ' ' || substr($line, $end - 1, 1) eq "\t")) {
             # Content-Length is 1*DIGIT with nothing after it, as this server
             # has always required, even trailing whitespace.
-            return ($bad, $ret) if $name eq 'content-length';
+            return (_bad_request(), $ret) if $name eq 'content-length';
             $end-- while $end > $start && (substr($line, $end - 1, 1) eq ' ' || substr($line, $end - 1, 1) eq "\t");
         }
         push @fields, [$name, substr($line, $start, $end - $start)];
@@ -386,30 +387,36 @@ sub parse_request {
     if (@fields > $self->{max_header_count}) {
         return ({ error => 431, message => 'Request Header Fields Too Large' }, $ret);
     }
-    my (@headers, $cookie, @host, @content_length, @transfer_encoding);
+    my ($cookie, $merged, @host, @content_length, @transfer_encoding);
     my $expect_continue = 0;
     for my $field (@fields) {
         my ($name, $value) = @$field;
         if ($name eq 'cookie') {
-            if ($cookie) { $cookie->[1] .= "; $value" }
-            else         { push @headers, $cookie = ['cookie', $value] }
+            # Reuse the parsed pairs. Mark later Cookie lines for removal
+            # without shifting the array while iterating over it.
+            if ($cookie) {
+                $cookie->[1] .= "; $value";
+                undef $field;
+                $merged = 1;
+            }
+            else { $cookie = $field }
             next;
         }
         if    ($name eq 'host')              { push @host, $value }
         elsif ($name eq 'content-length')    { push @content_length, $value }
         elsif ($name eq 'transfer-encoding') { push @transfer_encoding, $value }
         elsif ($name eq 'expect')            { $expect_continue = 1 if lc($value) eq '100-continue' }
-        push @headers, $field;
     }
+    @fields = grep { defined } @fields if $merged;
 
     # RFC 9112 3.2: exactly one Host on HTTP/1.1, and never two.
-    return ($bad, $ret) if @host > 1 || ($http_version eq '1.1' && !@host);
+    return (_bad_request(), $ret) if @host > 1 || ($http_version eq '1.1' && !@host);
 
     # RFC 9112 6.3: one Content-Length, 1*DIGIT.
     my $content_length;
     if (@content_length) {
         my $cl_value = $content_length[0];
-        return ($bad, $ret) if @content_length > 1 || $cl_value !~ /\A[0-9]+\z/;
+        return (_bad_request(), $ret) if @content_length > 1 || $cl_value !~ /\A[0-9]+\z/;
 
         # Check for unreasonably large values (>2GB indicates potential DoS)
         # Using string length check to avoid Perl's numeric conversion issues
@@ -447,7 +454,7 @@ sub parse_request {
         raw_path        => $raw_path,
         query_string    => $query_string,
         http_version    => $http_version,
-        headers         => \@headers,
+        headers         => \@fields,
         content_length  => $content_length,
         chunked         => $chunked,
         expect_continue => $expect_continue,

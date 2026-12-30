@@ -1752,15 +1752,15 @@ kept-alive connection then idles out waiting for the next one.
 
 B<Default:> 60
 
-B<Performance note:> Each connection with a non-zero timeout creates a timer
-that is reset on every read event. For maximum throughput in high-performance
-scenarios, set C<timeout =E<gt> 0> to disable the idle timer entirely. This
-eliminates timer management overhead but means idle connections will never
-be automatically closed.
+B<Performance note:> Each connection with a non-zero timeout reuses one
+idle timer. When a deadline moves later the existing wakeup checks the
+new deadline and reschedules only if needed. C<timeout =E<gt> 0> disables
+the idle timer, including the deadline for incomplete HTTP/1.x request
+heads. This can allow slow clients to hold connections indefinitely.
 
 B<Example:>
 
-    # Disable idle timeout for maximum performance
+    # Disable the idle timeout only in a controlled environment
     my $server = PAGI::Server->new(
         app     => $app,
         timeout => 0,
@@ -1775,8 +1775,8 @@ B<Example:>
 B<CLI:> C<--timeout 0> or C<--timeout 30>
 
 B<Note:> This differs from C<request_timeout> (stall timeout during active
-request processing). The C<timeout> applies between requests; the
-C<request_timeout> applies during a request. For WebSocket and SSE, use
+request processing). C<timeout> also runs during HTTP/1.x
+body waits as described above. For WebSocket and SSE, use
 C<ws_idle_timeout> and C<sse_idle_timeout> respectively.
 
 =item lifespan_startup_timeout => $seconds
@@ -1995,6 +1995,13 @@ the peer's Close at once, but the scope ends -- and the application receives
 its C<websocket.disconnect> -- only when the transport then closes (HTTP/1.1)
 or the client ends its stream (HTTP/2). A peer that never lets that happen is
 ended C<close_incomplete> at this bound, with its own close code.
+
+On HTTP/2, a C<server_error>, C<protocol_error> or C<queue_overflow> ends
+the WebSocket scope immediately. The server gives the stream this many
+seconds to finish, starting when it queues the Close. Time spent waiting
+for flow-control credit counts. If the stream is still open, the server
+resets only that stream with C<CANCEL>. The application keeps its original
+disconnect reason.
 
 B<Default:> 10
 
@@ -5633,6 +5640,16 @@ sub effective_max_connections {
 __END__
 
 =head1 PERFORMANCE
+
+=head2 Optional response header validation
+
+Set C<PAGI_SERVER_XS=1> before loading the server to use
+L<PAGI::Server::XS> 0.002 or later for HTTP response start headers.
+An explicit opt-in requires a working installation at startup.
+The default is Perl. Invalid or unsupported inputs always go through
+the Perl validator for the same checks and diagnostics. Serialization
+and event sequencing stay in Perl. This setting is independent of
+C<PAGI_FUTURE_XS>.
 
 =head2 Future::XS
 
