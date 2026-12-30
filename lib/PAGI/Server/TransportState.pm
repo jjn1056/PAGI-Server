@@ -208,11 +208,11 @@ registration order with no arguments. See L</Callback registrations>.
 
 sub on_high_water {
     my ($self, $cb) = @_;
+    return PAGI::Server::_Registration->new() if $self->{_retired};
     my $registration = PAGI::Server::_Registration->new(
         $self->{_high_water_callbacks} //= {}, ++$self->{_serial}, $cb,
     );
 
-    return $registration unless $self->{_high_water_callbacks};
     if ($self->{_above_high}) {
         # Already in the high state: this late registrant fires now.
         $self->_invoke($cb);
@@ -245,6 +245,7 @@ cleanup in the handler.
 
 sub on_drain {
     my ($self, $cb) = @_;
+    return PAGI::Server::_Registration->new() if $self->{_retired};
     return PAGI::Server::_Registration->new(
         $self->{_drain_callbacks} //= {}, ++$self->{_serial}, $cb,
     );
@@ -265,6 +266,9 @@ below the low mark. Edge-triggered and idempotent while above.
 # registries before releasing captures, including during reentrant teardown.
 sub _retire_callbacks {
     my ($self) = @_;
+    # Registries are allocated lazily. Absence alone cannot signal retirement.
+    $self->{_retired} = 1;
+    return unless $self->{_serial};
     my ($high, $drain) = delete @$self{qw(_high_water_callbacks _drain_callbacks)};
     # _fire may still have a reference to the registry being delivered.
     %$high = () if $high;
@@ -275,7 +279,7 @@ sub _retire_callbacks {
 sub _check_watermarks {
     my ($self) = @_;
 
-    return unless $self->{_high_water_callbacks};
+    return if $self->{_retired};
     return if $self->{_above_high};     # already armed; waiting for drain
 
     my $high = $self->high_water_mark;
@@ -287,9 +291,10 @@ sub _check_watermarks {
 
     # Arm drain detection through the source: when the buffer falls below the
     # low mark, fire on_drain and re-arm the cycle.
-    my $drain = $self->{_drain_callbacks} or return;
+    return if $self->{_retired};  # a high-water listener can retire us
     return unless $self->{_h1} || $self->{_arm_drain};
     # A pending drain owns its listeners until delivery or cancellation.
+    my $drain = $self->{_drain_callbacks} //= {};
     my $fire = sub {
         $self->{_above_high} = 0;
         $self->_fire($drain);

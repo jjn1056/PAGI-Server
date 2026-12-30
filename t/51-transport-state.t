@@ -264,6 +264,18 @@ subtest 'watermarks rearm after an unprintable listener error' => sub {
     }
 };
 
+subtest 'a transport retired before its first registration stays inert' => sub {
+    my $t = mk_ts(buf => 70000);
+    $t->_retire_callbacks;
+    my $calls = 0;
+    $t->on_high_water(sub { ++$calls })->remove;
+    my $drain = $t->on_drain(sub { ++$calls });
+    $t->_check_watermarks;
+    _drain();
+    is $calls, 0, 'late registration cannot revive watermark delivery';
+    $drain->remove;
+};
+
 subtest 'retirement preserves removal and ignores late registrations' => sub {
     my $t = mk_ts(buf => 70000);
     my $calls = 0;
