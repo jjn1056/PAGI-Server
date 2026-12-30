@@ -6,6 +6,8 @@ use IO::Async::Stream;
 use Future;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/../lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../../lib";
 use Socket qw(AF_UNIX SOCK_STREAM);
 
@@ -269,10 +271,32 @@ sub response_frames {
     return @frames;
 }
 
+sub frame_pump {
+    my ($client, $sock, $raw) = @_;
+    return sub {
+        my ($what, $ready) = @_;
+        for (1 .. 200) {
+            if (defined fileno $sock) {
+                my $out = $client->mem_send;
+                $sock->syswrite($out) if length $out;
+            }
+            $loop->loop_once(0.01);
+            if (defined fileno $sock) {
+                while ($sock->sysread(my $buf, 65536)) {
+                    $$raw .= $buf;
+                    $client->mem_recv($buf);
+                }
+            }
+            return if $ready->();
+        }
+        die "Timed out waiting for $what\n";
+    };
+}
+
 # Stop inside the wrapper, so we can end the stream while dispatch is
 # still awaiting the application. Release the gate only after observing on_end.
 sub audit_case {
-    my ($submit, $phase, $end, $outcome) = @_;
+    my ($submit, $phase, $end, $outcome, @failure) = @_;
     my $gate = Future->new;
     my ($cs, $entered, $app_future, $caught, $received, @log);
     my ($ends, $count) = (0, 0);
@@ -340,24 +364,7 @@ sub audit_case {
     complete_h2_handshake($client, $sock);
     my $sid = $submit->($client);
     my $raw = '';
-    my $pump = sub {
-        my ($what, $ready) = @_;
-        for (1 .. 200) {
-            if (defined fileno $sock) {
-                my $out = $client->mem_send;
-                $sock->syswrite($out) if length $out;
-            }
-            $loop->loop_once(0.01);
-            if (defined fileno $sock) {
-                while ($sock->sysread(my $buf, 65536)) {
-                    $raw .= $buf;
-                    $client->mem_recv($buf);
-                }
-            }
-            return if $ready->();
-        }
-        die "Timed out waiting for $what\n";
-    };
+    my $pump = frame_pump($client, $sock, \$raw);
     # An empty write completes behind the server's queued frames.
     my $drain = sub {
         my $flushed = $io->write('');
@@ -395,7 +402,7 @@ sub audit_case {
         $raw = '';
     }
     ok(!$app_future->is_ready && !$gate->is_ready, 'audit and application still pending');
-    $outcome eq 'done' ? $gate->done : $gate->fail("late audit failed\n");
+    $outcome eq 'done' ? $gate->done : $gate->fail("late audit failed\n", @failure);
     $pump->('dispatch', sub { $count && $ends });
     is($count, 1, 'one request accounted for');
     if ($other) {
@@ -448,11 +455,90 @@ for my $case ([HTTP => $http], [SSE => $sse], [WebSocket => $ws]) {
         };
     }
 }
+subtest 'a broken disconnect category after reset leaves the sibling usable' => sub {
+    audit_case($http, 'send', 'reset', 'fail', Local::Broken->new, 'client_closed');
+};
+subtest 'a broken disconnect reason after reset leaves the sibling usable' => sub {
+    audit_case($http, 'send', 'reset', 'fail', 'pagi.disconnected', Local::Broken->new);
+};
 subtest 'HTTP send audit fails on a live stream' => sub { audit_case($http, 'send', 'live', 'fail') };
 subtest 'HTTP returns before start after reset' => sub { audit_case($http, 'receive', 'reset', 'done') };
 subtest 'HTTP returns after start after reset' => sub { audit_case($http, 'send', 'reset', 'done') };
 subtest 'wrapper handles audit failure after reset' => sub { audit_case($http, 'send', 'reset', 'caught') };
 subtest 'cleanup fails after abort' => sub { audit_case($http, 'send', 'abort', 'fail') };
 subtest 'cleanup fails after peer socket closes' => sub { audit_case($http, 'send', 'close', 'fail') };
+
+sub bad_diagnostic {
+    my ($phase) = @_;
+    my ($gate, $sibling_gate) = (Future->new, Future->new);
+    my ($cs, $sibling_cs, @log, %status, %body, %closed);
+    my ($count, $ends) = (0, 0);
+    my $original = \&PAGI::Server::_on_request_complete;
+    no warnings 'redefine';
+    local *PAGI::Server::_on_request_complete = sub { ++$count; goto &$original };
+
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        return if $scope->{type} eq 'lifespan';
+        if ($cs) {
+            $sibling_cs = $scope->{'pagi.connection'};
+            await $sibling_gate;
+            await $send->({ type => 'http.response.start', status => 200, headers => [] });
+            await $send->({ type => 'http.response.body', body => 'ok', more => 0 });
+            return;
+        }
+        $cs = $scope->{'pagi.connection'};
+        $cs->on_end(sub { ++$ends });
+        if ($phase eq 'sse') {
+            await $send->({ type => 'sse.start' });
+        } elsif ($phase ne 'before') {
+            await $send->({ type => 'http.response.start', status => 200, headers => [] });
+            await $send->({ type => 'http.response.body', body => 'prefix', more => $phase eq 'partial' ? 1 : 0 });
+        }
+        await $gate;
+        die Local::Broken->new;
+    };
+    my ($conn, $io, $sock, $server) = create_h2_connection(
+        app => $app, logger => sub { push @log, $_[0] });
+    my $client = create_client(
+        on_header          => sub { $status{$_[0]} = $_[2] if $_[1] eq ':status'; 0 },
+        on_data_chunk_recv => sub { $body{$_[0]} .= $_[1]; 0 },
+        on_stream_close    => sub { $closed{$_[0]} = $_[1]; 0 },
+    );
+    complete_h2_handshake($client, $sock);
+    my $raw = '';
+    my $pump = frame_pump($client, $sock, \$raw);
+    my $sid = ($phase eq 'sse' ? $sse : $http)->($client);
+    $pump->('first request', sub { $cs });
+    my $other = $http->($client);
+    $pump->('sibling request', sub { $sibling_cs });
+    if ($phase eq 'partial' || $phase eq 'complete') {
+        $pump->('body', sub { ($body{$sid} // '') eq 'prefix' });
+    }
+    $gate->done;
+    $pump->('dispatch', sub { $count && $ends && exists $closed{$sid} });
+    is($ends, 1, 'one terminal notification');
+    my $complete = $phase eq 'complete';
+    is($cs->disconnect_reason, $complete ? undef : 'server_error');
+    is($cs->disconnect_detail, $complete ? undef : '[unprintable Local::Broken]');
+    my $expected = $phase eq 'before' ? [500, "Internal Server Error\n", 0]
+                 : $phase eq 'sse'    ? [200, '', 2]
+                 : [200, 'prefix', $complete ? 0 : 2];
+    is([$status{$sid}, $body{$sid} // '', $closed{$sid}], $expected, 'status, body and close code');
+    ok($sibling_cs->is_connected, 'sibling still connected');
+    $sibling_gate->done;
+    $pump->('sibling completion', sub { exists $closed{$other} && $count >= 2 });
+    is([$status{$other}, $body{$other}, $closed{$other}], [200, 'ok', 0]);
+    is($count, 2, 'both requests counted once');
+    is(errors_in(\@log), [match(qr/^PAGI application error .*HTTP\/2 stream $sid\).*:\s*\[unprintable Local::Broken\]$/)],
+        'one application error on the right stream');
+    $io->close_now;
+    $sock->close;
+    $loop->remove($server);
+}
+
+for my $phase (qw(before partial complete sse)) {
+    subtest "a bad diagnostic leaves a sibling usable ($phase)" => sub { bad_diagnostic($phase) };
+}
 
 done_testing;

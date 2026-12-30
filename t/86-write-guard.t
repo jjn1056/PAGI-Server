@@ -5,6 +5,8 @@ use IO::Async::Loop;
 use IO::Socket::INET;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 
 plan skip_all => "Server integration tests not supported on Windows" if $^O eq 'MSWin32';
@@ -30,13 +32,14 @@ plan skip_all => "Server integration tests not supported on Windows" if $^O eq '
 
 use PAGI::Server;
 
+our $write_failure;
 our ($ARMED, $ALWAYS, $DIES) = (0, 0, 0);
 {
     no warnings 'redefine';
     package IO::Socket::IP;
     sub syswrite {
         if ($main::ARMED)  { $main::ARMED = 0; $main::DIES++; die "armed write failure\n" }
-        if ($main::ALWAYS) { $main::DIES++; die "persistent write failure\n" }
+        if ($main::ALWAYS) { $main::DIES++; die $main::write_failure }
         my $self = shift;
         return $self->SUPER::syswrite(@_);
     }
@@ -60,7 +63,7 @@ my $app = async sub {
     my $conn = $scope->{'pagi.connection'};
     $conn->on_disconnect(sub { $ended{$path} = [ $conn->disconnect_reason, $conn->disconnect_detail ] });
     $ARMED  = 1 if $path eq '/boom' || $path eq '/stream';
-    $ALWAYS = 1 if $path eq '/stuck' || $path eq '/stream-stuck' || $path =~ m{\A/close};
+    $ALWAYS = 1 if $path eq '/stuck' || $path =~ m{\A/stream-} || $path =~ m{\A/close};
     await $send->({ type => 'http.response.start', status => 200,
                     headers => [['content-type', 'text/plain']] });
     if ($path =~ m{\A/stream}) {
@@ -118,9 +121,14 @@ for my $case (['/boom', qr/armed write failure/, 'once'],
               # Connection, before the loop flushes: the guard must not need it.
               ['/close-stuck', qr/persistent write failure/, 'on a Connection: close request',
                "GET /close-stuck HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"],
+              ['/stream-broken', qr/\[unprintable Local::Broken\]/, 'with a broken formatter while streaming',
+               undef, Local::Broken->new],
+              ['/close-broken', qr/\[unprintable Local::Broken\]/, 'with a broken formatter after completion',
+               "GET /close-broken HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", Local::Broken->new],
               ['/close-http10', qr/persistent write failure/, 'on an HTTP/1.0 request',
                "GET /close-http10 HTTP/1.0\r\n\r\n"]) {
     my ($path, $message, $how, $head) = @$case;
+    local $write_failure = $case->[4] // "persistent write failure\n";
     ($DIES, @log) = (0);
     my ($wire, $eof) = request(client(), $path, $head);
     $ALWAYS = 0;

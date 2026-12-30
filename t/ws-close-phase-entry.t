@@ -3,6 +3,8 @@ use strict;
 use warnings;
 use Test2::V0;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 use IO::Async::Loop;
 use IO::Async::Timer::Countdown;
@@ -178,6 +180,26 @@ subtest 'a non-live deadline trips the guard before any timer is cancelled' => s
     like($logs[0]{message}, qr/without a live close deadline/, 'the log names the invariant');
 
     $conn->_stop_idle_timer;
+    $loop->remove($server);
+};
+
+subtest 'deadline arm failure tears down the connection and rethrows the original' => sub {
+    my ($server, $conn) = build_conn();
+    my $original = Local::Broken->new;
+    my @closed;
+    no warnings 'redefine';
+    local *PAGI::Server::Connection::_arm_ws_close_deadline = sub { die $original };
+    local *PAGI::Server::Connection::_handle_disconnect_and_close = sub {
+        my ($self, $reason, %args) = @_;
+        push @closed, [$reason, $args{detail}];
+    };
+    for my $enter (sub { $conn->_enter_ws_h1_closing_phase },
+                   sub { $conn->_enter_ws_h2_closing_phase(1, {}) }) {
+        @closed = ();
+        my $caught = dies { $enter->() };
+        is($caught, exact_ref($original), 'caller receives the original failure');
+        is(\@closed, [['server_error', 'failed to enter WebSocket closing phase: [unprintable Local::Broken]']]);
+    }
     $loop->remove($server);
 };
 

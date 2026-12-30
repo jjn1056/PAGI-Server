@@ -11,6 +11,9 @@
 
 use strict;
 use warnings;
+use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use Test2::V0;
 use Scalar::Util qw(weaken);
 use Future;
@@ -238,6 +241,27 @@ subtest 'a callback error goes to the injected log at error' => sub {
     like($events[0][1], qr/\Atransport callback error: boom at /, 'naming the failure');
     unlike($events[0][1], qr/\n\z/, 'with no trailing newline');
     is(\@warnings, [], 'nothing went to warn');
+};
+
+subtest 'watermarks rearm after an unprintable listener error' => sub {
+    for my $injected (0, 1) {
+        my (@log, @warnings, @events);
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $t = mk_ts(high => 100, low => 20,
+            log => $injected ? sub { push @log, [@_] } : undef);
+        $t->on_high_water(sub { die Local::Broken->new });
+        $t->on_high_water(sub { push @events, 'pause' });
+        $t->on_drain(sub { push @events, 'resume' });
+        for (1..2) {
+            $buf = 150;
+            $t->_check_watermarks;
+            _drain();
+        }
+        is(\@events, [qw(pause resume pause resume)]);
+        my $message = 'transport callback error: [unprintable Local::Broken]';
+        is(\@log, $injected ? [(['error', $message]) x 2] : []);
+        is(\@warnings, $injected ? [] : [("$message\n") x 2]);
+    }
 };
 
 done_testing;

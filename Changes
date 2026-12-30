@@ -2,6 +2,9 @@
 
 Unreleased
 
+  - If an exception dies while converting to text, report it as
+    [unprintable ClassName]. Other requests can continue, and a failed
+    callback no longer interrupts cleanup or strands queued sends.
   - The runner leaves middleware to the application in every environment.
     Remove --default-middleware, --no-default-middleware and the
     default_middleware constructor option. Add any linting explicitly.

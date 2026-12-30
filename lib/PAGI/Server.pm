@@ -54,6 +54,7 @@ use POSIX ();
 use Fcntl ();
 
 use PAGI::Server::AppNormalizer ();
+use PAGI::Server::_Diagnostic ();
 use PAGI::Server::Connection;
 use PAGI::Server::EventValidator;
 use PAGI::Server::JSONLog ();
@@ -5110,11 +5111,16 @@ async sub _run_lifespan_startup {
     # Start the lifespan app handler
     # We run it in the background and wait for startup.complete
     my $app_future = (async sub {
-        my $ok = eval {
-            await $self->{app}->($scope, $receive, $send);
-            1;
-        };
-        my $err = $ok ? undef : $@;
+        my $caught;
+        {
+            local $@;
+            my $ok = eval {
+                await $self->{app}->($scope, $receive, $send);
+                1;
+            };
+            $caught = $@ unless $ok;
+        }
+        my $err = defined $caught ? PAGI::Server::_Diagnostic::text($caught) : undef;
 
         if (!$startup_complete->is_ready) {
             # The app finished -- by returning cleanly OR by throwing -- without

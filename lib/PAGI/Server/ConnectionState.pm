@@ -6,6 +6,7 @@ use warnings;
 our $VERSION = '0.003000';
 
 use Scalar::Util qw(weaken);
+use PAGI::Server::_Diagnostic ();
 use PAGI::Server::_Registration ();
 
 =encoding utf8
@@ -370,8 +371,11 @@ sub _notify_observers {
     for my $id (sort { $a <=> $b } keys %$pending) {
         my $future = delete $pending->{$id} or next;
         next if $future->is_ready;
-        eval { $future->done($self->{_reason}); 1 }
-            or $self->_log(error => "$name callback error: " . (split /\n/, $@)[0]);
+        local $@;
+        next if eval { $future->done($self->{_reason}); 1 };
+        my $text = PAGI::Server::_Diagnostic::text($@);
+        my ($line) = split /\n/, $text, 2;
+        $self->_log(error => "$name callback error: " . ($line // ''));
     }
 }
 
@@ -514,7 +518,10 @@ sub _notify_callbacks {
 sub _invoke {
     my ($self, $event, $cb) = @_;
     my @args = $event eq 'on_complete' ? () : @{$self}{qw(_reason _detail)};
-    eval { $cb->(@args); 1 } or $self->_log(error => "$event callback error: $@");
+    local $@;
+    return if eval { $cb->(@args); 1 };
+    my $text = PAGI::Server::_Diagnostic::text($@);
+    $self->_log(error => "$event callback error: $text");
 }
 
 =head2 _mark_disconnected

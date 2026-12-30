@@ -6,6 +6,8 @@ use IO::Async::Stream;
 use Future;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 use PAGI::Server;
 use IO::Socket::INET;
@@ -474,7 +476,8 @@ subtest 'a held send whose Future the application dropped still delivers, and wa
     stop_server($server);
 };
 
-subtest 'a callback that dies on a held send does not strand the others' => sub {
+sub check_held_sends {
+    my ($failure, $expected) = @_;
     my %futures;
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -489,7 +492,7 @@ subtest 'a callback that dies on a held send does not strand the others' => sub 
         my $all = Future->wait_all(@sent);
         if ($who eq '/first') {
             my ($held) = grep { !$_->is_ready } @sent;
-            $held->on_done(sub { die "callback boom\n" });
+            $held->on_done(sub { die $failure });
         }
         await $all;
         await $send->({ type => 'http.response.body', body => '' });
@@ -501,16 +504,17 @@ subtest 'a callback that dies on a held send does not strand the others' => sub 
     my $second = $clients[1]->{request}->(get('/second'), $ENDED);
     ok(pump_until(sub { $first->is_ready && $second->is_ready }, 10), 'both responses completed');
     is(scalar(grep { !$_->is_done } map { @$_ } values %futures), 0, 'every send of both scopes resolved');
-    is([map { "$_->{level}: $_->{message}" } grep { $_->{message} =~ /callback boom/ } @log],
-        ["error: PAGI application error in a callback on a send's Future: callback boom"],
+    is([map { "$_->{level}: $_->{message}" } grep { $_->{message} =~ /\Q$expected\E/ } @log],
+        ["error: PAGI application error in a callback on a send's Future: $expected"],
         'and the death was logged once, as an error');
-    @log = grep { $_->{message} !~ /callback boom/ } @log;
+    @log = grep { $_->{message} !~ /\Q$expected\E/ } @log;
     $_->{leave}->() for @clients;
     stop_server($server);
-};
+}
 
 # The same callback failure when the client leaves while the sends are held.
-subtest 'a callback that dies on a held send when its client leaves does not strand the others' => sub {
+sub check_lost_peer {
+    my ($failure, $expected) = @_;
     my %state;
     my ($server, @clients) = endless_streams(50, \%state);
     my $burst = client($server);
@@ -518,16 +522,16 @@ subtest 'a callback that dies on a held send when its client leaves does not str
     pump_until(sub { $state{burst} }) or die "the burst never ran\n";
     my @held = grep { !$_->is_ready } @{ $state{burst} };
     cmp_ok(scalar @held, '>=', 2, scalar(@held) . ' of its twelve sends are held');
-    $held[0]->on_fail(sub { die "callback boom\n" });
+    $held[0]->on_fail(sub { die $failure });
     $burst->{leave}->();
     my $escaped;
     for my $turn (1 .. 5) { eval { $loop->loop_once(0.01); 1 } or $escaped = $@ }
     is($escaped, undef, 'the death does not reach the event loop');
     is(scalar(grep { !$_->is_failed } @held), 0, 'all held sends failed within five loop turns');
-    is([map { "$_->{level}: $_->{message}" } grep { $_->{message} =~ /callback boom/ } @log],
-        ["error: PAGI application error in a callback on a send's Future: callback boom"],
+    is([map { "$_->{level}: $_->{message}" } grep { $_->{message} =~ /\Q$expected\E/ } @log],
+        ["error: PAGI application error in a callback on a send's Future: $expected"],
         'and the death was logged once, as an error');
-    @log = grep { $_->{message} !~ /callback boom/ } @log;
+    @log = grep { $_->{message} !~ /\Q$expected\E/ } @log;
     $state{stop} = 1;
     $state{parked}->done;
     ok(pump_until(sub { ($state{finished} // 0) >= 50 }), 'all other applications finished');
@@ -537,6 +541,28 @@ subtest 'a callback that dies on a held send when its client leaves does not str
         'every interrupted send kept its own failure despite the callback exception');
     $_->{leave}->() for @clients;
     stop_server($server);
+}
+
+for my $case (["callback boom\n", 'callback boom'], [Local::Broken->new, '[unprintable Local::Broken]']) {
+    subtest "held sends finish after $case->[1]" => sub { check_held_sends(@$case) };
+    subtest "held sends fail on peer loss after $case->[1]" => sub { check_lost_peer(@$case) };
+}
+
+subtest 'each wake preserves the enclosing exception' => sub {
+    my @messages;
+    my $server = PAGI::Server->new(app => sub {}, quiet => 1,
+        logger => sub { push @messages, $_[0]{message} });
+    for my $throws (0, 1) {
+        my ($first, $next) = (Future->new, Future->new);
+        $first->on_done(sub { die Local::Broken->new }) if $throws;
+        my $outer = bless {}, 'Local::Outer';
+        local $@ = $outer;
+        PAGI::Server::Connection::_wake_io_waiters($server, [$first, $next], 'receive');
+        my $after = $@;
+        is($after, exact_ref($outer));
+        ok($next->is_done, 'second waiter resolved');
+    }
+    is(\@messages, ["PAGI application error in a callback on a receive's Future: [unprintable Local::Broken]"]);
 };
 
 subtest 'a second request on the connection is answered whole' => sub {

@@ -6,6 +6,7 @@ use warnings;
 our $VERSION = '0.003000';
 
 use Scalar::Util qw(weaken);
+use PAGI::Server::_Diagnostic ();
 use PAGI::Server::_Registration ();
 
 =head1 NAME
@@ -281,9 +282,11 @@ sub _fire {
 
 sub _invoke {
     my ($self, $cb) = @_;
+    local $@;
     return if eval { $cb->(); 1 };
-    chomp(my $error = $@);
-    $self->_log(error => "transport callback error: $error");
+    my $text = PAGI::Server::_Diagnostic::text($@);
+    chomp $text;
+    $self->_log(error => "transport callback error: $text");
 }
 
 # Report through the log the server injected; a handle built without one
