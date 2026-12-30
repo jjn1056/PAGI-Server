@@ -6,6 +6,8 @@ use IO::Async::Stream;
 use Future;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 use Socket qw(AF_UNIX SOCK_STREAM);
 
@@ -164,6 +166,7 @@ sub refusing {
         await $receive->() if $ws;
         await $send->({ type => 'http.response.start', status => 403, headers => [] });
         await $send->({ type => 'http.response.body', body => 'no', more => 1 });
+        die $then if ref $then;
         $dies->() if $then eq 'dies';
         return;
     };
@@ -217,6 +220,65 @@ subtest 'plain HTTP: an app that dies before http.response.start' => sub {
     my $r = run_h1(request => $HTTP, app => async sub { $dies->() });
     settled_ok($r, 'server_error', 'the handler broke', 'HTTP');
     is(status_of($r->{wire}), 500, 'a 500');
+};
+
+subtest 'one conversion supplies log and detail' => sub {
+    my $error = Local::StringifyOnce->new("database unavailable\nretry later\n");
+    my $r = run_h1(request => $HTTP, app => async sub { die $error });
+    settled_ok($r, 'server_error', 'database unavailable', 'before start');
+    is(status_of($r->{wire}), 500);
+    is($r->{log}, ["PAGI application error: database unavailable\nretry later"]);
+    is($error->{calls}, 1);
+    unlike($r->{wire}, qr/database unavailable|retry later|unprintable|formatter died/);
+};
+
+my $marker = '[unprintable Local::Broken]';
+subtest 'unprintable exception before start' => sub {
+    my $r = run_h1(request => $HTTP, app => async sub { die Local::Broken->new });
+    settled_ok($r, 'server_error', $marker, 'before start');
+    is(status_of($r->{wire}), 500);
+    is($r->{log}, ["PAGI application error: $marker"]);
+    unlike($r->{wire}, qr/unprintable|formatter died/);
+};
+
+subtest 'interrupted SSE and refused upgrades stay incomplete' => sub {
+    my $stream = async sub {
+        my ($scope, $receive, $send) = @_;
+        await $send->({ type => 'sse.start', status => 200, headers => [] });
+        await $send->({ type => 'sse.send', data => 'hi' });
+        die Local::Broken->new;
+    };
+    for my $case (['SSE', $SSE, $stream, 200],
+                  ['SSE', $SSE, refusing(0, Local::Broken->new), 403],
+                  ['WebSocket', $UPGRADE, refusing(1, Local::Broken->new), 403]) {
+        my ($kind, $request, $app, $status) = @$case;
+        my $r = run_h1(request => $request, app => $app);
+        settled_ok($r, 'server_error', $marker, $kind);
+        is(status_of($r->{wire}), $status);
+        is($r->{log}, ["PAGI application error ($kind): $marker"]);
+        unlike($r->{wire}, qr/0\r\n\r\n\z|unprintable|formatter died/);
+    }
+};
+
+subtest 'WebSocket sends one Close and preserves a handshake in progress' => sub {
+    for my $closing (0, 1) {
+        my $r = run_h1(request => $UPGRADE, app => async sub {
+            my ($scope, $receive, $send) = @_;
+            await $receive->();
+            await $send->({ type => 'websocket.accept' });
+            await $send->({ type => 'websocket.close', code => 1000 }) if $closing;
+            die Local::Broken->new;
+        }, after => $closing ? sub { $_[0]->syswrite(masked_close()) } : undef);
+        my $code = $closing ? 1000 : 1011;
+        my (undef, $frames) = split /\r\n\r\n/, $r->{wire}, 2;
+        is($frames, pack('CCn', 0x88, 2, $code), 'one Close, no diagnostic in the payload');
+        is($r->{log}, ["PAGI application error (WebSocket): $marker"]);
+        if ($closing) {
+            is($r->{on_complete}, 1, 'original handshake completed');
+        } else {
+            settled_ok($r, 'server_error', $marker, 'accepted socket');
+        }
+    }
 };
 
 done_testing;

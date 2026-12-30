@@ -2,6 +2,18 @@
 
 Unreleased
 
+  - Opt in to native HTTP response header validation with
+    PAGI_SERVER_XS=1 and the optional PAGI::Server::XS 0.002.
+    Perl remains the default and handles all validation errors.
+
+  - Reuse the pending idle timer across requests. An earlier wakeup
+    checks the current deadline before closing an idle connection.
+    This reduces timer queue work on busy keep-alive connections.
+
+  - If an exception dies while converting to text, report it as
+    [unprintable ClassName]. Other requests can continue, and a failed
+    callback no longer interrupts cleanup or strands queued sends.
+
   - The runner leaves middleware to the application in every environment.
     Remove --default-middleware, --no-default-middleware and the
     default_middleware constructor option. Add any linting explicitly.
@@ -27,6 +39,9 @@ Unreleased
   - Breaking change. on_high_water and on_drain return registrations.
     Make separate calls on the transport instead of chaining them.
 
+  - After a WebSocket error, reset an HTTP/2 stream that stays open
+    past ws_close_timeout, even if the peer blocks the Close frame.
+    Other streams and the original disconnect reason are unaffected.
   - WebSocket sends on HTTP/1.1 and HTTP/2 encode text once and preserve
     binary octets regardless of Perl's UTF-8 flag. Surrogates and values
     above U+10FFFF fail the send Future. Upgrade PAGI-Tools alongside

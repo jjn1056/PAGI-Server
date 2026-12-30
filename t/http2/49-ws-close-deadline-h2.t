@@ -34,10 +34,8 @@ BEGIN {
 # The PANEL ruling: RST_STREAM(NO_ERROR) AFTER a valid peer Close is a NORMAL
 # close (the handshake completed), NOT transport loss.
 #
-# These cases are all APP-INITIATED (the handler sends websocket.close). The
-# peer-initiated close (peer sends Close first) is a completed handshake at the
-# reciprocal-Close point and stays clean -- covered by t/http2/47 and
-# t/http2/48, not here.
+# Server error Closes use the same interval to release an open stream
+# after the scope ends. Peer-initiated handshakes are in t/http2/47 and 48.
 # =============================================================================
 
 use PAGI::Server::Connection;
@@ -91,7 +89,7 @@ sub create_h2_connection {
         server           => $server,
         h2_protocol      => $server->{http2_protocol},
         alpn_protocol    => 'h2',
-        ws_close_timeout => $overrides{ws_close_timeout} // 10,
+        %overrides,
     );
 
     $server->add_child($stream);
@@ -101,6 +99,7 @@ sub create_h2_connection {
 }
 
 sub create_client {
+    my %callbacks = @_;
     require Net::HTTP2::nghttp2::Session;
     return Net::HTTP2::nghttp2::Session->new_client(
         callbacks => {
@@ -109,18 +108,19 @@ sub create_client {
             on_frame_recv      => sub { 0 },
             on_data_chunk_recv => sub { 0 },
             on_stream_close    => sub { 0 },
+            %callbacks,
         },
     );
 }
 
 sub complete_h2_handshake {
-    my ($client, $client_sock) = @_;
+    my ($client, $client_sock, %settings) = @_;
 
     $loop->loop_once(0.1);
     my $server_settings = '';
     $client_sock->sysread($server_settings, 4096);
 
-    $client->send_connection_preface;
+    $client->send_connection_preface(%settings);
     $client_sock->syswrite($client->mem_send);
     $loop->loop_once(0.1);
 
@@ -348,10 +348,10 @@ subtest 'app close, peer answers, stream closes -> CLEAN (pending until then)' =
 # 2. app close, peer silent, the deadline expires -> close_timeout / 1006.
 #    (app returns after sending its close.)
 # ============================================================
-subtest 'app close, peer silent, deadline expires -> close_timeout/1006' => sub {
+subtest 'app Close 1011, peer silent, deadline expires -> close_timeout/1006' => sub {
     my %obs;
     my $park = $loop->new_future;
-    my $app  = app_initiated_close(\%obs, $park, park => 0);
+    my $app  = app_initiated_close(\%obs, $park, park => 0, code => 1011);
     my ($conn, $stream_io, $client_sock, $server) =
         create_h2_connection(app => $app, ws_close_timeout => 0.3);
     my $client = create_client();
@@ -993,6 +993,217 @@ subtest 'h2 close_timeout resolution emits a structured observability log line' 
 
     $park->done unless $park->is_ready;
     eval { $stream_io->close_now };
+    $loop->remove($server);
+};
+
+# Server errors end the PAGI scope immediately. Only the HTTP/2 stream
+# remains, possibly with its Close still waiting for flow-control credit.
+my %error_close = (
+    return   => [1011, 'server_error',   '', 'accepted socket left without a closing handshake'],
+    throw    => [1011, 'server_error',   '', 'handler died'],
+    opcode   => [1002, 'protocol_error', 'Reserved opcode'],
+    utf8     => [1007, 'protocol_error', 'Invalid UTF-8'],
+    overflow => [1008, 'queue_overflow', 'Message queue overflow', 'inbound message queue at 1'],
+);
+
+sub error_frame {
+    my ($cause) = @_;
+    # FIN, masked, zero mask. The first message triggers the handler or
+    # fills the queue, so a second unread message exceeds the cap of one.
+    my $text = pack 'C*', 0x81, 0x81, 0, 0, 0, 0, 65;
+    return pack('C*', 0x83, 0x80, 0, 0, 0, 0)       if $cause eq 'opcode';
+    return pack('C*', 0x81, 0x81, 0, 0, 0, 0, 0xff) if $cause eq 'utf8';
+    return $text . $text if $cause eq 'overflow';
+    return $text;
+}
+
+sub check_error_close {
+    my ($cause, $peer, $blocked) = @_;
+    my ($code, $reason, $text, $detail) = @{$error_close{$cause}};
+    my $timeout = 0.25;
+    my $gate = $loop->new_future;
+    my ($cs, $recv, @callbacks, @logs);
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        if ($scope->{type} eq 'http') {
+            await $gate;
+            await $send->({ type => 'http.response.start', status => 200, headers => [] });
+            await $send->({ type => 'http.response.body', body => 'ok', more => 0 });
+            return;
+        }
+        return unless $scope->{type} eq 'websocket';
+        $cs = $scope->{'pagi.connection'};
+        $recv = $receive;
+        $cs->on_complete(sub { push @callbacks, 'complete' });
+        $cs->on_disconnect(sub { push @callbacks, 'disconnect' });
+        $cs->on_end(sub { push @callbacks, 'end' });
+        await $receive->();
+        await $send->({ type => 'websocket.accept' });
+        if ($cause eq 'return' || $cause eq 'throw') {
+            await $receive->();
+            die "handler died\n" if $cause eq 'throw';
+        } else {
+            await $cs->end_future;
+        }
+        return;
+    };
+    my $server = create_test_server(app => $app, log_level => 'warn',
+        logger => sub { push @logs, $_[0]->{message} // '' });
+    open my $fh, '>', \my $access or die $!;
+    my ($conn, $io, $sock) = create_h2_connection(app => $app, server => $server,
+        ws_close_timeout => $timeout, max_receive_queue => 1, access_log => $fh,
+        _access_log_formatter => PAGI::Server->_compile_access_log_format('%X'));
+
+    my (%status, %body, %closed, @data, @resets, $id, $ping_ack);
+    my $client = create_client(
+        on_header          => sub { $status{$_[0]} = $_[2] if $_[1] eq ':status'; 0 },
+        on_data_chunk_recv => sub { $body{$_[0]} .= $_[1]; 0 },
+        on_stream_close    => sub { $closed{$_[0]} = $_[1]; 0 },
+        on_frame_recv      => sub {
+            my ($f) = @_;
+            $ping_ack++ if $f->{type} == 6 && ($f->{flags} & 1);
+            return 0 unless defined $id && $f->{stream_id} == $id;
+            push @data, $f->{flags} if $f->{type} == 0;  # DATA
+            push @resets, $id       if $f->{type} == 3;  # RST_STREAM
+            return 0;
+        },
+    );
+    complete_h2_handshake($client, $sock, $blocked ? (initial_window_size => 0) : ());
+    my $other;
+    if ($peer eq 'silent' && !$blocked) {
+        $other = $client->submit_request(method => 'GET', path => '/other',
+            scheme => 'https', authority => 'localhost', headers => []);
+    }
+    $id = open_ws_stream($client, $sock);
+    my $ss = $conn->{h2_streams}{$id};
+    send_stream_data($client, $sock, $id, error_frame($cause));
+    ok(pump_until($client, $sock, sub { @callbacks >= 2 && ($blocked || @data) }),
+        'scope ends immediately');
+    my $timer = $ss->{ws_close_deadline};
+    ok($timer && $timer->is_running, 'stream has a live deadline after disconnect');
+    is($conn->{h2_open_streams}, $other ? 2 : 1, 'stream still open');
+    is(\@resets, [], 'no immediate reset');
+    ok($ss->{send_queue_bytes} && !@data, 'Close waiting for credit') if $blocked;
+
+    my $check_scope = sub {
+        is([sort @callbacks], [qw(disconnect end)], 'one disconnect and end, no completion');
+        is([$cs->disconnect_reason, $cs->disconnect_detail, $cs->close_code, $cs->close_reason],
+            [$reason, $detail // $text, 1006, undef], 'original error and peer metadata');
+        is(scalar $recv->()->get, { type => 'websocket.disconnect', code => $code, reason => $reason },
+            'original disconnect event');
+    };
+    $recv->()->get if $cause eq 'overflow';  # queued message ahead of disconnect
+    $check_scope->();
+    my @before = @logs;
+    is(scalar @logs, $code == 1011 ? 1 : 0, 'one error log only for a failed handler');
+
+    if ($peer eq 'teardown') {
+        $conn->_handle_disconnect_and_close('server_shutdown', close_now => 1);
+    } elsif ($peer eq 'write timeout') {
+        # Advance the write sweep while the Close is still blocked.
+        my $now = time;
+        $conn->_h2_reset_write_stalled_streams($now, 1);
+        $conn->_h2_reset_write_stalled_streams($now + 2, 1);
+        like($logs[-1], qr/Write timeout/, 'the write timeout won');
+        push @before, $logs[-1];
+    } elsif ($peer eq 'reset') {
+        send_rst_stream($client, $sock, $id, 8);
+    } elsif ($peer eq 'finish') {
+        send_stream_data($client, $sock, $id, client_close_frame(1000), 1);
+        if ($blocked) {
+            $client->submit_window_update($id, 65536);
+            $sock->syswrite($client->mem_send);
+        }
+    } elsif ($peer ne 'silent') {
+        my $data = $peer eq 'close' ? client_close_frame(1000)
+                 : $peer eq 'repeat' ? error_frame('opcode') : '';
+        send_stream_data($client, $sock, $id, $data, $peer eq 'end' ? 1 : 0);
+        # A PING acknowledgement proves the server processed the preceding DATA.
+        $client->submit_ping(0, '12345678');
+        $sock->syswrite($client->mem_send);
+        ok(pump_until($client, $sock, sub { $ping_ack }), 'server processed late input');
+        is(refaddr($ss->{ws_close_deadline}), refaddr($timer), 'original timer survives late input');
+        ok($conn->{h2_session}->get_stream_remote_close($id), 'peer finished its half') if $peer eq 'end';
+    }
+
+    unless ($peer eq 'teardown') {
+        my $early = $peer eq 'reset' || $peer eq 'finish';
+        ok(pump_until($client, $sock, sub {
+            !exists $conn->{h2_streams}{$id} && exists $closed{$id}
+        }, 20), 'stream released on both ends');
+        if ($early || $peer eq 'write timeout') {
+            my $past = $loop->delay_future(after => $timeout + 0.05);
+            ok(pump_until($client, $sock, sub { $past->is_ready }), 'past the original deadline');
+        }
+        is(\@resets, $early ? [] : [$id], 'only a stalled stream gets one server reset');
+        is($closed{$id}, $peer eq 'finish' ? 0 : 8, 'orderly completion or CANCEL');
+        is($conn->{h2_session}->get_stream_remote_close($id), undef, 'nghttp2 released stream');
+        is($conn->{h2_open_streams}, $other ? 1 : 0, 'open count dropped once');
+        is($access, "$reason\n", 'one access record with original reason');
+        my $sent = !$blocked || $peer eq 'finish';
+        my $close = Protocol::WebSocket::Frame->new(type => 'close',
+            buffer => pack('n', $code) . $text)->to_bytes;
+        is($body{$id} // '', $sent ? $close : '', 'exactly the expected Close bytes');
+        is(\@data, $sent ? [1] : [], 'one final DATA with END_STREAM if credit permits');
+    }
+    ok(!$ss->{ws_close_deadline} && !($timer && $timer->parent), 'timer detached');
+    $check_scope->();
+    is(\@logs, \@before, 'cleanup adds no error or handshake timeout');
+    if ($other) {
+        $gate->done;
+        ok(pump_until($client, $sock, sub { exists $closed{$other} }), 'sibling finishes');
+        is([$status{$other}, $body{$other}, $closed{$other}], [200, 'ok', 0], 'sibling unaffected');
+    }
+    $io->close_now unless $conn->{closed};
+    $loop->remove($server);
+}
+
+for my $cause (sort keys %error_close) {
+    subtest "$cause with a silent peer" => sub { check_error_close($cause, 'silent') };
+}
+for my $peer (qw(close repeat finish reset teardown)) {
+    subtest "protocol error then $peer" => sub { check_error_close('opcode', $peer) };
+}
+for my $peer (qw(silent end finish), 'write timeout') {
+    subtest "server error at zero credit then $peer" => sub { check_error_close('return', $peer, 1) };
+}
+
+subtest 'a queued application Close cannot replace an error deadline' => sub {
+    my (@pending, $cs);
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        return unless $scope->{type} eq 'websocket';
+        $cs = $scope->{'pagi.connection'};
+        await $receive->();
+        await $send->({ type => 'websocket.accept' });
+        await $send->({ type => 'websocket.send', bytes => 'x' x 4096 });
+        push @pending, $send->({ type => 'websocket.send', text => 'blocked' });
+        push @pending, $send->({ type => 'websocket.close', code => 1000 });
+        await $cs->end_future;
+    };
+    my ($conn, $io, $sock, $server) = create_h2_connection(app => $app,
+        write_high_watermark => 2048, write_low_watermark => 1024);
+    my $client = create_client();
+    complete_h2_handshake($client, $sock, initial_window_size => 0);
+    my $id = open_ws_stream($client, $sock);
+    my $ss = $conn->{h2_streams}{$id};
+    is(scalar(grep { !$_->is_ready } @pending), 2, 'send and Close both waiting');
+
+    send_stream_data($client, $sock, $id, error_frame('opcode'));
+    ok(pump_until($client, $sock, sub { $cs->disconnect_reason }), 'error overtakes pending sends');
+    my $timer = $ss->{ws_close_deadline};
+    ok($timer && $timer->is_running, 'error deadline armed');
+    $client->submit_window_update($id, 65536);
+    $sock->syswrite($client->mem_send);
+    ok(pump_until($client, $sock, sub { $pending[-1]->is_ready }), 'queued Close resumed');
+    is([map { $_->is_failed ? [($_->failure)[1, 2]] : undef } @pending],
+        [(['pagi.disconnected', 'protocol_error']) x 2], 'both report the original failure');
+    is(refaddr($ss->{ws_close_deadline}), refaddr($timer), 'no second handshake timer');
+
+    send_stream_data($client, $sock, $id, client_close_frame(1000), 1);
+    ok(pump_until($client, $sock, sub { !exists $conn->{h2_streams}{$id} }), 'stream closed');
+    ok(!$timer->parent, 'original timer removed');
+    $io->close_now;
     $loop->remove($server);
 };
 

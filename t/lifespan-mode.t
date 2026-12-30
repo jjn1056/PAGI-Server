@@ -4,6 +4,8 @@ use Test2::V0;
 use IO::Async::Loop;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 
 use PAGI::Server;
@@ -104,6 +106,38 @@ subtest "bin/pagi-server --lifespan off exits nonzero with the spec-forbids mess
     like($out, qr/Invalid lifespan_mode 'off'/, 'stderr carries the same rejection message');
     like($out, qr/the PAGI Lifespan spec forbids skipping the protocol/,
         'stderr explains why per the Lifespan spec');
+};
+
+subtest 'broken startup error follows the selected mode' => sub {
+    my $loop = IO::Async::Loop->new;
+    for my $mode (qw(auto on)) {
+        for my $explicit (0, 1) {
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                await $receive->();
+                die Local::Broken->new unless $explicit;
+                await $send->({ type => 'lifespan.startup.failed', message => 'pool unavailable' });
+            };
+            my $server = PAGI::Server->new(
+                app => $app, quiet => 1, lifespan_mode => $mode, lifespan_startup_timeout => 1);
+            $loop->add($server);
+            my $startup = $server->_run_lifespan_startup;
+            $loop->await($startup);
+            my $result = $startup->get;
+            if ($explicit) {
+                is($result, {success => 0, message => 'pool unavailable'}, "$mode respects explicit failure");
+            } elsif ($mode eq 'auto') {
+                is($result, {success => 1, lifespan_supported => 0}, 'auto treats the throw as a decline');
+                is($server->{_startup_notes}, [['lifespan',
+                    'not supported, continuing without it (application raised: [unprintable Local::Broken])']]);
+            } else {
+                is($result, {success => 0,
+                    message => "lifespan_mode is 'on' but the application raised: [unprintable Local::Broken]"},
+                    'strict startup fails with the diagnostic');
+            }
+            $loop->remove($server);
+        }
+    }
 };
 
 done_testing;

@@ -6,6 +6,7 @@ use warnings;
 our $VERSION = '0.003000';
 
 use Scalar::Util qw(weaken);
+use PAGI::Server::_Diagnostic ();
 use PAGI::Server::_Registration ();
 
 =encoding utf8
@@ -88,9 +89,7 @@ sub new {
         # Response progress (HTTP): set when http.response.start is emitted.
         _response_started => 0,
 
-        on_disconnect => {},
-        on_complete   => {},
-        on_end        => {},
+        # Callback registries are allocated by the first registration.
     }, $class;
 
     # Weaken to avoid circular reference: Connection -> ConnectionState -> Connection
@@ -370,8 +369,11 @@ sub _notify_observers {
     for my $id (sort { $a <=> $b } keys %$pending) {
         my $future = delete $pending->{$id} or next;
         next if $future->is_ready;
-        eval { $future->done($self->{_reason}); 1 }
-            or $self->_log(error => "$name callback error: " . (split /\n/, $@)[0]);
+        local $@;
+        next if eval { $future->done($self->{_reason}); 1 };
+        my $text = PAGI::Server::_Diagnostic::text($@);
+        my ($line) = split /\n/, $text, 2;
+        $self->_log(error => "$name callback error: " . ($line // ''));
     }
 }
 
@@ -491,7 +493,7 @@ sub _outcome { $_[0]{_completed} ? 'on_complete' : 'on_disconnect' }
 sub _register {
     my ($self, $event, $cb) = @_;
     if ($self->{_connected}) {
-        return PAGI::Server::_Registration->new($self->{$event}, ++$self->{_serial}, $cb);
+        return PAGI::Server::_Registration->new($self->{$event} //= {}, ++$self->{_serial}, $cb);
     }
 
     $self->_invoke($event, $cb) if $event eq 'on_end' || $event eq $self->_outcome;
@@ -501,7 +503,7 @@ sub _register {
 sub _notify_callbacks {
     my ($self) = @_;
     for my $event ($self->_outcome, 'on_end') {
-        my $callbacks = $self->{$event};
+        my $callbacks = $self->{$event} or next;
         for my $id (sort { $a <=> $b } keys %$callbacks) {
             # A previous callback may have removed this one.
             my $cb = delete $callbacks->{$id} or next;
@@ -514,7 +516,10 @@ sub _notify_callbacks {
 sub _invoke {
     my ($self, $event, $cb) = @_;
     my @args = $event eq 'on_complete' ? () : @{$self}{qw(_reason _detail)};
-    eval { $cb->(@args); 1 } or $self->_log(error => "$event callback error: $@");
+    local $@;
+    return if eval { $cb->(@args); 1 };
+    my $text = PAGI::Server::_Diagnostic::text($@);
+    $self->_log(error => "$event callback error: $text");
 }
 
 =head2 _mark_disconnected
@@ -567,7 +572,8 @@ sub _mark_disconnected {
 
     # No abnormal-end observers: release unused hooks without scheduling an
     # empty delivery. Late observers read the terminal facts above.
-    unless (%{$self->{on_disconnect}} || %{$self->{on_end}}
+    unless (($self->{on_disconnect} && %{$self->{on_disconnect}})
+            || ($self->{on_end} && %{$self->{on_end}})
             || $self->{disconnect_future} || $self->{end_future}) {
         delete $self->{on_complete};
         $self->{_on_abort} = undef;
@@ -630,7 +636,8 @@ sub _mark_complete {
 
     # No completion observers: release unused hooks without scheduling an
     # empty delivery. Late observers read the terminal facts above.
-    unless (%{$self->{on_complete}} || %{$self->{on_end}}
+    unless (($self->{on_complete} && %{$self->{on_complete}})
+            || ($self->{on_end} && %{$self->{on_end}})
             || $self->{end_future}) {
         delete $self->{on_disconnect};
         $self->{_on_abort}  = undef;

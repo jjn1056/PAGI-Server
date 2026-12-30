@@ -60,6 +60,12 @@ cpanm Net::HTTP2::nghttp2
 `Future::IO` is recommended so application code can sleep and do I/O without
 coupling to a specific event loop.
 
+Response header validation uses Perl by default. For optional native
+validation, build the separate `PAGI::Server::XS` 0.002 distribution from
+the repository's `xs/` directory and set `PAGI_SERVER_XS=1` before startup.
+An explicit opt-in requires the module to load successfully. Serialization
+stays in Perl, and this setting does not enable `Future::XS`.
+
 ## Quick start
 
 A PAGI application is an `async sub` that receives `($scope, $receive, $send)`.

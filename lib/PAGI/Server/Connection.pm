@@ -16,6 +16,7 @@ use IO::Async::Timer::Countdown;
 use IO::Async::Timer::Periodic;
 use Time::HiRes qw(gettimeofday tv_interval);
 use PAGI::Server::AsyncFile;
+use PAGI::Server::_Diagnostic ();
 use PAGI::Server::ConnectionState;
 use PAGI::Server::TransportState;
 use PAGI::Server::EventValidator;
@@ -144,16 +145,23 @@ my %H1_CONNECTION_SPECIFIC_HEADER = map { $_ => 1 } qw(transfer-encoding connect
 sub _h1_strip_connection_headers {
     my $self = shift;
     my ($headers) = @_;
+    # Response starts also need these flags. Detect them during the
+    # filtering pass; callers handling trailers only need the list.
+    my ($length, $date, $upgrade) = (0, 0, 0);
     my @kept;
     for my $h (@$headers) {
-        my ($name, $value) = @$h;
-        if ($H1_CONNECTION_SPECIFIC_HEADER{lc $name}) {
+        my $name = $h->[0];
+        my $lc = lc $name;
+        if ($H1_CONNECTION_SPECIFIC_HEADER{$lc}) {
             $self->_log(warn => "PAGI: connection-specific header '$name' stripped from HTTP/1.1 response");
             next;
         }
+        $length  = 1 if $lc eq 'content-length';
+        $date    = 1 if $lc eq 'date';
+        $upgrade = 1 if $lc eq 'upgrade';
         push @kept, $h;
     }
-    return \@kept;
+    return wantarray ? (\@kept, $length, $date, $upgrade) : \@kept;
 }
 
 # SSE client-signal check (PAGI Www.pod "SSE Connection Detection"): the
@@ -413,6 +421,7 @@ sub start {
             my $s = shift;
             my $before = length $_[1];   # $_[1] is the buffer the writer consumes
             my $written;
+            local $@;
             if (eval { $written = $s->$inner_writer(@_); 1 }) {
                 # What this call took from the buffer has been written: it
                 # leaves the count of queued bytes (see _write_out), and the
@@ -490,29 +499,25 @@ sub start {
             # Wrap processing in eval to prevent exceptions from crashing the event loop
             # This is critical - Protocol::WebSocket::Frame can throw exceptions for
             # oversized payloads, and other parsing code may throw as well
-            eval {
-                # HTTP/2: feed data to session for frame processing
+            local $@;
+            my $ok = eval {
                 if ($weak_self->{is_h2}) {
                     $weak_self->_h2_process_data;
-                    return;
                 }
-
-                # If in WebSocket mode, process WebSocket frames. h1_seq
-                # alone cannot say so: an SSE scope's state lives there too
-                # and also ends in 'closed', and bytes that arrive after its
-                # sse.close while the application still runs are the next
-                # request, buffered below until the scope ends.
-                if (($weak_self->{scope_kind} // '') eq 'websocket'
+                # Only an accepted WebSocket owns the incoming frames.
+                # A closed SSE scope can already be buffering the next request.
+                elsif (($weak_self->{scope_kind} // '') eq 'websocket'
                         && _ws_handshake_accepted($weak_self->{h1_seq})) {
                     $weak_self->_process_websocket_frames;
-                    return;
                 }
-
-                $weak_self->_wake_receive_pending;
-
-                $weak_self->_try_handle_request;
+                else {
+                    $weak_self->_wake_receive_pending;
+                    $weak_self->_try_handle_request;
+                }
+                1;
             };
-            if (my $error = $@) {
+            unless ($ok) {
+                my $error = PAGI::Server::_Diagnostic::text($@);
                 # Log the error and close the connection gracefully
                 my $conn = $weak_self or return 0;
                 $conn->_log(error => "PAGI connection error: $error");
@@ -559,7 +564,9 @@ sub start {
             # response whose last send was accepted has already ended cleanly
             # (Www.pod: the server finished its output processing), so only
             # this log can say so; one still streaming ends as write_error.
-            my $detail = defined $died ? (_detail_from_error("$died") // 'unknown error') : undef;
+            my $detail = defined $died
+                ? (_detail_from_error(PAGI::Server::_Diagnostic::text($died)) // 'unknown error')
+                : undef;
             if (defined $detail and my $log = $weak_self // $weak_server) {
                 $log->_log(error => "socket write died: $detail; the connection was closed", __PACKAGE__);
             }
@@ -583,15 +590,10 @@ sub start {
     );
 }
 
-# Arm the idle timeout. Called once at connection setup (before any request
-# has completed on this connection) and again whenever a long-lived mode
-# that removed the timer (SSE) hands the connection back to ordinary
-# keep-alive request handling, or a plain request completes and the
-# connection stays open awaiting the next one. The same timer instance
-# serves both cases (it is only reset, never re-created, by ordinary reads);
-# on_expire decides its reason token at fire time from _served_a_request,
-# per the spec's split between idle_timeout (nothing has arrived yet) and
-# keepalive_timeout (a request already completed on this connection).
+# The idle deadline is authoritative. A queued alarm is only a wakeup:
+# it can be earlier than the current deadline, or fire during a pause.
+# Keep it queued across short requests to avoid removing and reinserting
+# a timer on every turn. SSE and WebSocket transitions still remove it.
 sub _start_idle_timer {
     my ($self) = @_;
 
@@ -599,13 +601,30 @@ sub _start_idle_timer {
     return unless $self->{timeout} && $self->{timeout} > 0 && $self->{server};
 
     weaken(my $weak_self = $self);
-
+    my $deadline = Time::HiRes::time() + $self->{timeout};
+    $self->{_idle_deadline} = $self->{_idle_wakeup} = $deadline;
+    # EV dispatches same-turn callbacks in a different order if we leave
+    # the countdown queued during a handler (pipelined on_complete).
+    my $loop = $self->{server}->loop;
+    $self->{_idle_eager} = $loop && $loop->isa('IO::Async::Loop::EV');
     my $timer = IO::Async::Timer::Countdown->new(
         delay => $self->{timeout},
         on_expire => sub {
-            return unless $weak_self;
-            return if $weak_self->{closed};
-            # Close idle connection
+            my ($alarm) = @_;
+            return unless $weak_self && !$weak_self->{closed};
+            return unless $weak_self->{idle_timer} && $weak_self->{idle_timer} == $alarm;
+
+            $weak_self->{_idle_wakeup} = undef;
+            my $due = $weak_self->{_idle_deadline};
+            return unless defined $due;  # paused until the client has the turn
+            my $remaining = $due - Time::HiRes::time();
+            if ($remaining > 0) {
+                $weak_self->{_idle_wakeup} = $due;
+                $alarm->configure(delay => $remaining);
+                $alarm->start;
+                return;
+            }
+
             my $reason = $weak_self->{_served_a_request} ? 'keepalive_timeout' : 'idle_timeout';
             $weak_self->_handle_disconnect_and_close($reason,
                 detail => "no traffic for $weak_self->{timeout}s");
@@ -618,37 +637,42 @@ sub _start_idle_timer {
 
 sub _reset_idle_timer {
     my ($self) = @_;
-
     return unless $self->{idle_timer};
 
-    # Debounce: rescheduling the IO::Async countdown on every read is costly
-    # under keep-alive load -- it re-enqueues a loop timer each time. Reset at
-    # most ~20x/second; this coarsens the idle timeout by at most ~50ms, which is
-    # immaterial for a multi-second idle timeout but cuts the per-request timer
-    # churn dramatically under load.
+    # Retain the existing 50ms debounce for body and between-stream reads.
     my $now = Time::HiRes::time();
     return if defined $self->{_idle_reset_at} && ($now - $self->{_idle_reset_at}) < 0.05;
     $self->{_idle_reset_at} = $now;
-
-    $self->{idle_timer}->reset;
-    $self->{idle_timer}->start unless $self->{idle_timer}->is_running;
+    $self->_set_idle_deadline($now + $self->{timeout});
 }
 
-# HTTP/1.x request cycle: no idle expiry while a request is handled -- the
-# handler may take as long as it needs -- and a full timeout for the next
-# request once the response is done.
 sub _pause_idle_timer {
     my ($self) = @_;
     return unless $self->{idle_timer};
-    $self->{idle_timer}->stop if $self->{idle_timer}->is_running;
+    $self->{_idle_deadline} = undef;
+    if ($self->{_idle_eager} && defined $self->{_idle_wakeup}) {
+        $self->{idle_timer}->stop;
+        $self->{_idle_wakeup} = undef;
+    }
 }
 
 sub _restart_idle_timer {
     my ($self) = @_;
     return unless $self->{idle_timer};
     $self->{_idle_reset_at} = undef;
-    $self->{idle_timer}->stop if $self->{idle_timer}->is_running;
-    $self->{idle_timer}->start;
+    $self->_set_idle_deadline(Time::HiRes::time() + $self->{timeout});
+}
+
+sub _set_idle_deadline {
+    my ($self, $due) = @_;
+    $self->{_idle_deadline} = $due;
+    # Re-arm if the alarm fired while paused or the clock moved back.
+    return if defined $self->{_idle_wakeup} && $self->{_idle_wakeup} <= $due;
+    $self->{_idle_wakeup} = $due;
+    my $timer = $self->{idle_timer};
+    $timer->stop if $timer->is_running;
+    $timer->configure(delay => $self->{timeout});
+    $timer->start;
 }
 
 # HTTP/1.x request body: while the application waits for body bytes the client
@@ -731,6 +755,7 @@ sub _stop_idle_timer {
         $self->{server}->remove_child($self->{idle_timer});
     }
     $self->{idle_timer} = undef;
+    delete @$self{qw(_idle_deadline _idle_wakeup _idle_reset_at _idle_eager)};
 }
 
 # =============================================================================
@@ -1110,10 +1135,12 @@ sub _h2_on_body {
     return unless $stream;
 
     if ($stream->{is_websocket} && _ws_handshake_accepted($stream->{seq_state})) {
-        # WebSocket: DATA frames contain raw WebSocket frames
+        # After a server error only HTTP/2 is still active. A late Close or
+        # END_STREAM must leave the deadline for any blocked output intact.
+        return if $stream->{ws_disconnect_delivered};
         $self->_h2_process_ws_frames($stream_id, $stream, $data) if length($data);
 
-        if ($eof) {
+        if ($eof && !$stream->{ws_disconnect_delivered}) {
             # A completed closing handshake is a clean end (Www.pod "Meaning
             # per scope"): the peer's Close set ws_peer_closed and queued the
             # server's reciprocal Close + END_STREAM, so _h2_on_close runs on
@@ -1239,10 +1266,8 @@ sub _h2_on_body {
 # HTTP/2 goes through here.
 sub _h2_end_ws_stream {
     my ($self, $stream, %end) = @_;
-    # Dispose this stream's one-shot close deadline on every ws terminal path
-    # (the funnel every server-decided h2 ws end passes through), so it can
-    # neither fire late nor leak. A no-op when none was armed (peer-initiated
-    # close, a stream never in the app-initiated closing phase).
+    # End the handshake wait. If a server error leaves the stream open,
+    # _h2_ws_close reuses this slot until _h2_on_close comes through here.
     $self->_dispose_ws_close_deadline($stream) if $stream->{ws_close_deadline};
     $self->_record_end($stream, %end);
     if ($stream->{connection_state}) {
@@ -1663,8 +1688,10 @@ sub _h2_on_close {
 sub _h2_dispatch_stream {
     my ($self, $stream_id) = @_;
 
+    # Close may have run since dispatch was queued. Its cleanup is already
+    # complete even though the stream entry awaits deferred removal.
     my $stream_state = $self->{h2_streams}{$stream_id};
-    return unless $stream_state;
+    return unless $stream_state && !$stream_state->{h2_closed};
 
     my ($scope, $receive, $send);
 
@@ -1686,21 +1713,23 @@ sub _h2_dispatch_stream {
     weaken(my $weak_self = $self);
 
     my $future = (async sub {
-        eval {
-            await $weak_self->{app}->($scope, $receive, $send);
-        };
-        my $error = $@ && $self->_application_error($scope, $@);
+        my $caught;
+        {
+            local $@;
+            my $ok = eval {
+                await $weak_self->{app}->($scope, $receive, $send);
+                1;
+            };
+            $caught = $@ unless $ok;
+        }
 
-        # The boundary HTTP/1.1 has had all along, now around HTTP/2's own
-        # dispatch tail: everything from here on is the SERVER's code, the
-        # application having had its own eval above. An exception from it used
-        # to fail the adopted dispatch Future, and a failed adopted Future
-        # reaches IO::Async::Notifier::invoke_error, which -- with no on_error
-        # on PAGI::Server and no parent notifier -- is a bare die out of
-        # $loop->run, so one connection's fault ended the process. One eval
-        # frame per request; nothing per frame and nothing per receive.
+        # A fault in the server's own dispatch code belongs to this
+        # connection. Keep it out of the event loop's error handler.
+        local $@;
         eval {
             if ($weak_self) {
+                my $error = defined $caught ? $weak_self->_application_error($scope, $caught) : undef;
+                my $text = defined $error ? PAGI::Server::_Diagnostic::text($error) : undef;
                 my $cs = $stream_state->{connection_state};
 
                 # After an abnormal end, the missing or incomplete response
@@ -1749,8 +1778,8 @@ sub _h2_dispatch_stream {
 
                 if ($scope_already_ended) {
                     $self->_log(error =>
-                        "PAGI application error after scope end (HTTP/2 stream $stream_id): $error"
-                    ) if $error;
+                        "PAGI application error after scope end (HTTP/2 stream $stream_id): $text"
+                    ) if defined $text;
                 }
                 else {
                     if (!$stream_state->{response_started}) {
@@ -1758,8 +1787,8 @@ sub _h2_dispatch_stream {
                         # response, synthesize a 500 (only possible while no response
                         # has begun). A clean return that produced no response is a
                         # protocol error, same as a throw.
-                        $self->_log(error => $error
-                            ? "PAGI application error (HTTP/2 stream $stream_id): $error"
+                        $self->_log(error => defined $text
+                            ? "PAGI application error (HTTP/2 stream $stream_id): $text"
                             : "PAGI application returned without starting a response (HTTP/2 stream $stream_id)");
                         # Mark BEFORE the response settles: submitting it (below) can
                         # complete the stream synchronously once flushed, and
@@ -1780,7 +1809,7 @@ sub _h2_dispatch_stream {
                         # fall back to 'client_closed' and the event contradicts the
                         # object, which Www.pod "Agreement with disconnect events"
                         # forbids.
-                        my $no_response_detail = $error ? _detail_from_error($error)
+                        my $no_response_detail = defined $text ? _detail_from_error($text)
                                                        : 'no response was started';
                         $weak_self->_record_end($stream_state, reason => 'server_error',
                             detail => $no_response_detail);
@@ -1841,8 +1870,8 @@ sub _h2_dispatch_stream {
                             # swallowed, exactly as the clean branch below does.
                             $self->_log(error => 'PAGI application error after '
                                 . _h2_scope_verb($kind, $seq_now)
-                                . " (HTTP/2 stream $stream_id) while its closing handshake was pending: $error")
-                                if $error;
+                                . " (HTTP/2 stream $stream_id) while its closing handshake was pending: $text")
+                                if defined $text;
                         }
                         else {
                             my $started = PAGI::Server::EventValidator::scope_started($kind, $seq_now);
@@ -1850,7 +1879,7 @@ sub _h2_dispatch_stream {
                                         ? _h2_ws_clean_end($stream_state)
                                         : PAGI::Server::EventValidator::scope_send_clean('sse', $seq_now);
                             if ($started && !$clean) {
-                                $weak_self->_h2_incomplete_scope_end($stream_id, $stream_state, $error);
+                                $weak_self->_h2_incomplete_scope_end($stream_id, $stream_state, $text);
                             }
                             elsif ($clean) {
                                 # Clean end -- a completed closing handshake, sse.close,
@@ -1860,8 +1889,8 @@ sub _h2_dispatch_stream {
                                 $cs->_mark_complete if $cs;
                                 $self->_log(error => 'PAGI application error after '
                                     . _h2_scope_verb($kind, $seq_now)
-                                    . " ended cleanly (HTTP/2 stream $stream_id): $error")
-                                    if $error;
+                                    . " ended cleanly (HTTP/2 stream $stream_id): $text")
+                                    if defined $text;
                             }
                             # else ($started false, $clean false): the application never
                             # accepted, never started a stream, and never refused. The
@@ -1883,8 +1912,8 @@ sub _h2_dispatch_stream {
                         # still matches as a contiguous substring.
                         my $trailers_note = (($stream_state->{seq_state} // '') eq 'awaiting_trailers')
                             ? ' (trailers were declared but never sent)' : '';
-                        $self->_log(error => $error
-                            ? "PAGI application error after response started (HTTP/2 stream $stream_id): $error"
+                        $self->_log(error => defined $text
+                            ? "PAGI application error after response started (HTTP/2 stream $stream_id): $text"
                             : "PAGI application returned with an incomplete response (HTTP/2 stream $stream_id)$trailers_note");
                         # Mark BEFORE the RST. _h2_on_close fires for our own RST
                         # too (as an abnormal close, since seq_state never reached
@@ -1893,18 +1922,18 @@ sub _h2_dispatch_stream {
                         # is idempotent -- first mark wins -- so marking here first
                         # guarantees the app observes server_error.
                         $cs->_mark_disconnected('server_error',
-                            $error ? _detail_from_error($error)
+                            defined $text ? _detail_from_error($text)
                                     : (($stream_state->{seq_state} // '') eq 'awaiting_trailers'
                                         ? 'trailers were declared but never sent'
                                         : 'response started but never completed'));
                         $weak_self->_h2_reset_stream($stream_id, _h2_rst_error_code());
                     }
-                    elsif ($error) {
+                    elsif (defined $text) {
                         # Response already complete; cannot send a 500 or usefully
                         # reset a finished stream. Log only, in the h1 wording
                         # for the same condition (_handle_request's complete
                         # branch), with the stream id after it.
-                        $self->_log(error => "PAGI application error (after response complete) (HTTP/2 stream $stream_id): $error");
+                        $self->_log(error => "PAGI application error (after response complete) (HTTP/2 stream $stream_id): $text");
                     }
                 }
             }
@@ -1934,8 +1963,9 @@ sub _h2_dispatch_stream {
 # already in the stream's buffer, and _close reserves close_now for app_abort.
 sub _connection_handler_error {
     my ($self, $where, $error) = @_;
-    $self->_log(error => "PAGI connection handler error ($where): $error");
-    $self->_handle_disconnect_and_close('server_error', detail => _detail_from_error($error));
+    my $text = PAGI::Server::_Diagnostic::text($error);
+    $self->_log(error => "PAGI connection handler error ($where): $text");
+    $self->_handle_disconnect_and_close('server_error', detail => _detail_from_error($text));
     return;
 }
 
@@ -1955,21 +1985,21 @@ sub _h2_scope_verb {
 # An accepted websocket or started sse stream the application left without
 # its terminal event (Www.pod "Application Left a Response Incomplete").
 sub _h2_incomplete_scope_end {
-    my ($self, $stream_id, $stream_state, $error) = @_;
+    my ($self, $stream_id, $stream_state, $text) = @_;
 
     my $kind   = $stream_state->{is_websocket} ? 'websocket' : 'sse';
     my $seq    = $stream_state->{seq_state};
     my $verb   = _h2_scope_verb($kind, $seq);
     # A crash reports its error; a return reports what was left undone, in
     # the words HTTP/1.1 uses for the same ending.
-    my $detail = $error ? _detail_from_error($error)
+    my $detail = defined $text ? _detail_from_error($text)
                : ($seq // '') eq 'refusing' ? 'refusal started but never completed'
                : $kind eq 'websocket' && _ws_handshake_accepted($seq)
                    ? 'accepted socket left without a closing handshake'
                : $kind eq 'sse' ? 'sse.start without sse.close'
                : "started with $verb but never ended cleanly";
-    $self->_log(error => $error
-        ? "PAGI application error after $verb (HTTP/2 stream $stream_id): $error"
+    $self->_log(error => defined $text
+        ? "PAGI application error after $verb (HTTP/2 stream $stream_id): $text"
         : "PAGI application returned after $verb without ending the scope cleanly (HTTP/2 stream $stream_id)");
 
     if ($kind eq 'websocket' && _ws_handshake_accepted($seq)) {
@@ -2068,10 +2098,8 @@ sub _h2_on_frame_sent {
     # END_STREAM from each side and reserves RST_STREAM for the exception
     # path. RFC 9113 section 8.1 offers the reset for a response the server
     # completed before the request, which a tunnel the application closed by
-    # its own handshake is not. RFC 9113 section 8.5 expects the peer to send
-    # its own END_STREAM once it has received one, so nothing has to abandon
-    # that half. A refused handshake never accepted: it is the ordinary HTTP
-    # response section 8.1 describes, and it resets like any other.
+    # its own handshake is not. The WebSocket close deadline bounds the
+    # wait for the peer's END_STREAM. A refusal is an ordinary HTTP response.
     my $stream = $self->{h2_streams}{$stream_id};
     return if $stream && $stream->{is_websocket}
         && _ws_handshake_accepted($stream->{seq_state});
@@ -3185,6 +3213,9 @@ sub _h2_create_websocket_send {
         if (my $wait = $turn->{waiting}) {
             await $wait;
             return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
+            # The stream can outlive the scope. A queued Close or keepalive
+            # must not start new timers after a server error.
+            return if $ss->{ws_disconnect_delivered};
         }
         my $paced;
 
@@ -3992,18 +4023,8 @@ sub _h2_ws_close {
     my $ss = $self->{h2_streams}{$stream_id};
     return unless $ss;
 
-    # Idempotency guard: a stream already closing (a Close frame already
-    # queued, ws_eof_pending true) must not queue a second one. Without
-    # this, a burst of several frames that each independently warrant
-    # closure -- e.g. more inbound messages than max_receive_queue allows,
-    # already buffered in the parser before the first violation's `return`
-    # unwinds -- re-enters this sub once per remaining buffered frame (each
-    # later call to _h2_process_ws_frames resumes parsing where the last
-    # one left off) and would otherwise queue one Close frame per frame
-    # instead of the one the wire is supposed to see. The ending below still
-    # runs on a re-entry: recording, marking and enqueueing are each
-    # first-wins, so a repeat is a no-op, and the first frame to reach here
-    # after an application's own websocket.close still ends the scope.
+    # An error during an application close still ends the scope, but
+    # the stream only gets one Close frame.
     unless ($ss->{ws_eof_pending}) {
         $self->_h2_stop_ws_keepalive($ss);
 
@@ -4022,18 +4043,21 @@ sub _h2_ws_close {
             if $self->_h2_stream_alive($stream_id);
     }
 
-    # A server-detected protocol violation, queue overflow or abandoned scope
-    # is an abnormal end (Www.pod "Meaning per scope"), so the closes that
-    # come from this server name themselves here, after the frame is queued
-    # and before anything can wake the application. The words going to the
-    # peer double as this stream's disconnect detail unless the caller gives
-    # one of its own. The application's own websocket.close names nothing,
-    # because its clean end is already recorded as the send state 'closed'.
+    # Only a server-initiated Close names a reason. Check for an earlier
+    # disconnect after queueing because shutdown can still send 1012 on
+    # a stream whose peer already sent END_STREAM without a Close.
     return unless defined $a{reason};
+    return if $ss->{ws_disconnect_delivered};
     my $detail = $a{detail}
               // ((defined $a{text} && length $a{text}) ? $a{text} : undef);
     $self->_h2_end_ws_stream($ss, reason => $a{reason}, code => $a{code},
         (defined $detail ? (detail => $detail) : ()));
+
+    # Count time waiting for flow-control credit too. Shutdown has its
+    # own drain deadline. Waking the application above can close the stream.
+    $self->_arm_ws_h2_finish_bound($stream_id, $ss)
+        if $a{reason} ne 'server_shutdown' && !$self->{closed}
+        && $self->_h2_stream_alive($stream_id);
     return;
 }
 
@@ -4628,19 +4652,13 @@ sub _get_write_buffer_size {
 # transport_drain_fires: the connection going away is not a drain.
 sub _h1_transport_state {
     my ($self) = @_;
-    weaken(my $w = $self);
-    return PAGI::Server::TransportState->new(
-        measure   => sub { $w ? $w->_buffered_amount : 0 },
-        high      => sub { $w ? $w->{write_high_watermark} : undef },
-        low       => sub { $w ? $w->{write_low_watermark}  : undef },
-        arm_drain => sub {
-            my $fire = shift;
-            return unless $w;
-            push @{$w->{_drain_fires}}, $fire;
-            $w->_setup_drain_detection;
-        },
-        log       => $self->_transport_log_sink,
-    );
+    return PAGI::Server::TransportState->_new_h1($self);
+}
+
+sub _arm_h1_drain {
+    my ($self, $fire) = @_;
+    push @{$self->{_drain_fires}}, $fire;
+    $self->_setup_drain_detection;
 }
 
 # What buffered_amount reports for an HTTP/2 stream: its queued bytes and the
@@ -4867,10 +4885,11 @@ sub _wake_io_waiters {
     $operation //= 'send';
     for my $wait (@$waits) {
         next if $wait->is_ready;
+        local $@;
         next if eval { $wait->done; 1 };
-        my $error = $@;
-        chomp $error;
-        $reporter->_log(error => "PAGI application error in a callback on a ${operation}'s Future: $error");
+        my $text = PAGI::Server::_Diagnostic::text($@);
+        chomp $text;
+        $reporter->_log(error => "PAGI application error in a callback on a ${operation}'s Future: $text");
     }
     return;
 }
@@ -5131,6 +5150,7 @@ sub _enter_ws_h1_closing_phase {
     my ($self) = @_;
     weaken(my $weak_self = $self);
 
+    local $@;
     my $ok = eval {
         $self->_enter_ws_closing_phase($self,
             cancel_timers => sub {
@@ -5165,8 +5185,9 @@ sub _enter_ws_h1_closing_phase {
 
     # Guard tripped (or arming threw). Route to the connection error boundary.
     my $err = $@;
+    my $text = PAGI::Server::_Diagnostic::text($err);
     $self->_handle_disconnect_and_close('server_error',
-        detail => "failed to enter WebSocket closing phase: $err");
+        detail => "failed to enter WebSocket closing phase: $text");
     die $err;   # fail the app's send Future too -- the close did not take effect
 }
 
@@ -5319,6 +5340,7 @@ sub _enter_ws_h2_closing_phase {
     my ($self, $stream_id, $ss) = @_;
     weaken(my $weak_self = $self);
 
+    local $@;
     my $ok = eval {
         $self->_enter_ws_closing_phase($ss,
             cancel_timers => sub {
@@ -5352,37 +5374,27 @@ sub _enter_ws_h2_closing_phase {
     # Guard tripped (or arming threw). Route to the connection error boundary
     # and fail the app's send Future.
     my $err = $@;
+    my $text = PAGI::Server::_Diagnostic::text($err);
     $self->_handle_disconnect_and_close('server_error',
-        detail => "failed to enter WebSocket closing phase: $err");
+        detail => "failed to enter WebSocket closing phase: $text");
     die $err;
 }
 
-# Arm the h2 per-stream close-FINISH bound: one finite deadline (ws_close_timeout)
-# governing the wait for THIS stream to actually finish closing after the closing
-# handshake completes, on BOTH initiators (the peer-Close branch reaches here for
-# each). Reuses the deadline machinery's on_deadline seam and the same per-stream
-# ws_close_deadline slot the terminal path (_h2_end_ws_stream) disposes, so a
-# clean full stream closure disarms it automatically. On expiry the stream never
-# finished (a client that answered its Close but withheld its END_STREAM): RST it
-# and end the scope abnormally with close_incomplete, which preserves the peer's
-# close code/reason (WS-CLOSE-TRUTH-5) -- NOT close_timeout (the peer answered).
-# Per-stream: a sibling ws stream on the same connection is untouched. The h2 twin
-# of _arm_ws_h1_finish_bound.
+# Wait for the HTTP/2 stream to finish after a closing handshake or a
+# server error. Full stream closure or connection teardown disarms the timer.
 sub _arm_ws_h2_finish_bound {
     my ($self, $stream_id, $ss) = @_;
-
-    # Nothing to bound once the stream has already fully closed (the clean path's
-    # _h2_on_close disposes anything armed anyway); and one bound per stream --
-    # the app-initiated close deadline was disposed on the peer's Close before
-    # this runs, guard against a double arm regardless.
     return if $ss->{h2_closed} || $ss->{ws_close_deadline};
 
     $ss->{ws_close_deadline} = $self->_arm_ws_close_deadline($ss, sub {
         my ($conn, $scope) = @_;
-        # The bound elapsed with the stream still not closed. One structured warn
-        # line (per stream) marks the new abnormal-close population for an SRE
-        # dashboard, mirroring the close_timeout sibling; warn stays silent at the
-        # default/quiet threshold.
+        # A server error already ended the scope. Only release the stream.
+        if ($scope->{ws_disconnect_delivered}) {
+            $conn->_h2_reset_stream($stream_id, _h2_rst_cancel_code());
+            return;
+        }
+
+        # The peer answered the Close but never finished the stream.
         $conn->_log(warn => "HTTP/2 WebSocket stream $stream_id close-finish bound "
             . "expired (close_incomplete, $conn->{ws_close_timeout}s) - resetting the "
             . "stream, ending scope abnormally (close_code preserves the peer's)")
@@ -5593,9 +5605,15 @@ sub _application_error {
     my ($self, $scope, $error) = @_;
     my $reason = $scope->{'pagi.connection'}->disconnect_reason;
     return $error unless defined $reason && Scalar::Util::blessed($error)
-        && $error->isa('Future::Exception') && ($error->category // '') eq 'pagi.disconnected';
-    my ($cause) = $error->details;
-    return $error unless defined $cause && $cause eq $reason;
+        && $error->isa('Future::Exception');
+
+    # Application-supplied category or detail objects can throw on comparison.
+    # Only a positive match identifies this scope's interrupted I/O.
+    local $@;
+    return $error unless eval {
+        my ($cause) = $error->details;
+        ($error->category // '') eq 'pagi.disconnected' && defined $cause && $cause eq $reason;
+    };
     $self->_log(warn => "PAGI $scope->{type} I/O interrupted: $reason")
         unless $reason eq 'client_closed';
     return;
@@ -5604,10 +5622,10 @@ sub _application_error {
 # The transport has already recorded this request. There is no response
 # to repair, even if the application reports a separate error.
 sub _h1_ended {
-    my ($self, $scope, $error) = @_;
+    my ($self, $scope, $text) = @_;
     return unless $scope->{'pagi.connection'}->disconnect_reason;
-    $self->_log(error => "PAGI application error after scope end ($scope->{type}): $error")
-        if $error;
+    $self->_log(error => "PAGI application error after scope end ($scope->{type}): $text")
+        if defined $text;
     $self->{server}->_on_request_complete if $self->{server} && !$self->{_ws_closing_finished};
     return 1;
 }
@@ -5619,145 +5637,150 @@ async sub _handle_request {
     my $receive = $self->_create_receive($request);
     my $send = $self->_scope_sender($scope, $self->_create_send($request));
 
+    my $caught;
+    {
+        local $@;
+        my $ok = eval {
+            await $self->{app}->($scope, $receive, $send);
+            1;
+        };
+        $caught = $@ unless $ok;
+    }
+
+    # After suspension the read callback's guard is gone. Contain failures
+    # in the server's own cleanup before they reach the event loop.
+    local $@;
     eval {
-        await $self->{app}->($scope, $receive, $send);
-    };
-    my $error = $@ && $self->_application_error($scope, $@);
+        $self->_finish_http_request($request, $scope, $caught);
+        1;
+    } or $self->_connection_handler_error('HTTP/1.1', $@);
+    return;
+}
 
-    # The boundary HTTP/2's dispatch tail has, for the reason HTTP/1.1 has
-    # needed it all along: Future::AsyncAwait runs this sub synchronously only
-    # until the application suspends, and every application that does I/O
-    # suspends. From there this tail resumes on the event loop's own stack,
-    # outside the read handler's eval, and an exception from it failed the
-    # adopted {request_future} -- which reaches IO::Async::Notifier::invoke_error
-    # and, with no on_error on PAGI::Server, is a bare die out of $loop->run.
-    #
-    # Caught the read handler's own way ($@ after the eval) rather than with
-    # `eval { ...; 1 } or do { ... }`: this tail returns early, and a return
-    # inside an eval BLOCK leaves the eval rather than the sub, which would
-    # make the or-block fire on every early return with $@ empty.
-    eval {
-        return if $self->_h1_ended($scope, $error);
-        if ($error) {
-            # Delivery defines completion (Www.pod:1156-1165): if the terminal
-            # response event already went out, an exception thrown afterward is
-            # not a disconnect. Fire on_complete (never on_disconnect), leave
-            # disconnect_reason() undef, still warn (SHOULD log), and still
-            # close (MAY close) -- mirrors _h2_dispatch_stream's own log-only
-            # branch for an error after the response is already complete: that
-            # stream's connection_state is likewise marked complete before the
-            # exception is even observed there.
-            if ($self->{response_started} && (($self->{h1_seq} // '') eq 'complete')) {
-                $self->_log(error => "PAGI application error (after response complete): $error");
-                $self->_write_access_log;
-                $self->{server}->_on_request_complete if $self->{server};
-                if (my $conn_state = $self->{current_connection_state}) {
-                    $conn_state->_mark_complete;
-                }
-                $self->_close;
-                return;
+sub _finish_http_request {
+    my ($self, $request, $scope, $caught) = @_;
+    my $error = defined $caught ? $self->_application_error($scope, $caught) : undef;
+    my $text = defined $error ? PAGI::Server::_Diagnostic::text($error) : undef;
+    return if $self->_h1_ended($scope, $text);
+    if (defined $text) {
+        # Delivery defines completion (Www.pod:1156-1165): if the terminal
+        # response event already went out, an exception thrown afterward is
+        # not a disconnect. Fire on_complete (never on_disconnect), leave
+        # disconnect_reason() undef, still warn (SHOULD log), and still
+        # close (MAY close) -- mirrors _h2_dispatch_stream's own log-only
+        # branch for an error after the response is already complete: that
+        # stream's connection_state is likewise marked complete before the
+        # exception is even observed there.
+        if ($self->{response_started} && (($self->{h1_seq} // '') eq 'complete')) {
+            $self->_log(error => "PAGI application error (after response complete): $text");
+            $self->_write_access_log;
+            $self->{server}->_on_request_complete if $self->{server};
+            if (my $conn_state = $self->{current_connection_state}) {
+                $conn_state->_mark_complete;
             }
-
-            # Handle application error - always close connection after exception
-            # If response already started, we can't send error page (3.17)
-            if ($self->{response_started}) {
-                $self->_flush_pending_headers;   # don't lose a started response's headers
-                $self->_log(error => "PAGI application error (after response started): $error");
-            } else {
-                $self->_send_error_response(500, "Internal Server Error");
-                $self->_log(error => "PAGI application error: $error");
-            }
-            # Always close connection after exception (3.2) - don't try keep-alive
-            $self->_end_scope('server_error', detail => _detail_from_error($error));
+            $self->_close;
             return;
         }
 
-        # The application returned without starting a response. An incomplete
-        # response is a protocol error: if the client is still connected, synthesize
-        # a 500; either way do not keep-alive a connection on which no response was
-        # written (that would hang the client, which is waiting for a response). A
-        # response that was started but not completed is handled by the body-framing
-        # and keep-alive logic below.
-        if (!$self->{response_started}) {
-            unless ($self->{closed}) {
-                $self->_log(error => "PAGI application returned without starting a response");
-                $self->_send_error_response(500, "Internal Server Error");
-            }
-            $self->_end_scope('server_error', detail => 'no response was started');
-            return;
-        }
-
-        # The application resolved with a started but incomplete response
-        # (terminal body/file/fh — or promised trailers — never sent). Per the
-        # PAGI spec this is an abnormal end: never synthesize the terminal
-        # framing, never keep the connection alive, and report server_error
-        # through on_disconnect — a truncated response must be observable as
-        # truncated.
-        if ($self->{response_started} && ($self->{h1_seq} // 'complete') ne 'complete') {
-            $self->_flush_pending_headers;   # headers may still be buffered; no terminator follows
-            unless ($self->{closed}) {
-                $self->_log(error => ($self->{h1_seq} // '') eq 'awaiting_trailers'
-                    ? "PAGI application returned with an incomplete response (trailers were declared but never sent)"
-                    : "PAGI application returned with an incomplete response");
-            }
-            $self->_end_scope('server_error',
-                detail => (($self->{h1_seq} // '') eq 'awaiting_trailers')
-                    ? 'trailers were declared but never sent'
-                    : 'response started but never completed');
-            return;
-        }
-
-        # Flush any headers buffered by response.start that were never paired with a
-        # body write (a started-but-bodyless response).
-        $self->_flush_pending_headers;
-
-        # Write access log entry
-        $self->_write_access_log;
-
-        # Notify server that request completed (for max_requests tracking)
-        $self->{server}->_on_request_complete if $self->{server};
-
-        # Stop stall timer - request completed successfully
-        $self->_stop_stall_timer;
-
-        # A request has now completed on this connection: the idle timer's next
-        # expiry (if the connection stays open awaiting another request) reports
-        # keepalive_timeout rather than idle_timeout.
-        $self->{_served_a_request} = 1;
-
-        # Determine if we should keep the connection alive
-        my $keep_alive = $self->_should_keep_alive($request);
-
-        if ($keep_alive) {
-            # Reset for next request
-            $self->{handling_request} = 0;
-            $self->_end_body_waits;
-            $self->_restart_idle_timer;
-            $self->{response_started} = 0;
-            $self->{h1_seq} = 'initial';
-            $self->{_resp_pending} = undef;
-            $self->{response_status} = undef;
-            $self->{_response_size} = 0;
-            $self->{request_start} = undef;
-            $self->{current_request} = undef;
-            $self->{request_future} = undef;
-            $self->{current_connection_state} = undef;  # Clear for next request
-            if (my $ts = delete $self->{current_transport_state}) { $ts->_retire_callbacks }
-
-            # Whatever the application left unread of the request body is this
-            # connection's to discard before it parses anything else.
-            $self->_begin_body_discard($request);
-
-            # Check if there's more data in the buffer (pipelining)
-            if (length($self->{buffer}) > 0) {
-                $self->_try_handle_request;
-            }
+        # Handle application error - always close connection after exception
+        # If response already started, we can't send error page (3.17)
+        if ($self->{response_started}) {
+            $self->_flush_pending_headers;   # don't lose a started response's headers
+            $self->_log(error => "PAGI application error (after response started): $text");
         } else {
-            # Not keeping alive - close connection
-            $self->_handle_disconnect_and_close('request_complete');
+            $self->_send_error_response(500, "Internal Server Error");
+            $self->_log(error => "PAGI application error: $text");
         }
-    };
-    $self->_connection_handler_error('HTTP/1.1', $@) if $@;
+        # Always close connection after exception (3.2) - don't try keep-alive
+        $self->_end_scope('server_error', detail => _detail_from_error($text));
+        return;
+    }
+
+    # The application returned without starting a response. An incomplete
+    # response is a protocol error: if the client is still connected, synthesize
+    # a 500; either way do not keep-alive a connection on which no response was
+    # written (that would hang the client, which is waiting for a response). A
+    # response that was started but not completed is handled by the body-framing
+    # and keep-alive logic below.
+    if (!$self->{response_started}) {
+        unless ($self->{closed}) {
+            $self->_log(error => "PAGI application returned without starting a response");
+            $self->_send_error_response(500, "Internal Server Error");
+        }
+        $self->_end_scope('server_error', detail => 'no response was started');
+        return;
+    }
+
+    # The application resolved with a started but incomplete response
+    # (terminal body/file/fh — or promised trailers — never sent). Per the
+    # PAGI spec this is an abnormal end: never synthesize the terminal
+    # framing, never keep the connection alive, and report server_error
+    # through on_disconnect — a truncated response must be observable as
+    # truncated.
+    if ($self->{response_started} && ($self->{h1_seq} // 'complete') ne 'complete') {
+        $self->_flush_pending_headers;   # headers may still be buffered; no terminator follows
+        unless ($self->{closed}) {
+            $self->_log(error => ($self->{h1_seq} // '') eq 'awaiting_trailers'
+                ? "PAGI application returned with an incomplete response (trailers were declared but never sent)"
+                : "PAGI application returned with an incomplete response");
+        }
+        $self->_end_scope('server_error',
+            detail => (($self->{h1_seq} // '') eq 'awaiting_trailers')
+                ? 'trailers were declared but never sent'
+                : 'response started but never completed');
+        return;
+    }
+
+    # Flush any headers buffered by response.start that were never paired with a
+    # body write (a started-but-bodyless response).
+    $self->_flush_pending_headers;
+
+    # Write access log entry
+    $self->_write_access_log;
+
+    # Notify server that request completed (for max_requests tracking)
+    $self->{server}->_on_request_complete if $self->{server};
+
+    # Stop stall timer - request completed successfully
+    $self->_stop_stall_timer;
+
+    # A request has now completed on this connection: the idle timer's next
+    # expiry (if the connection stays open awaiting another request) reports
+    # keepalive_timeout rather than idle_timeout.
+    $self->{_served_a_request} = 1;
+
+    # Determine if we should keep the connection alive
+    my $keep_alive = $self->_should_keep_alive($request);
+
+    if ($keep_alive) {
+        # Reset for next request
+        $self->{handling_request} = 0;
+        $self->_end_body_waits;
+        $self->_restart_idle_timer;
+        $self->{response_started} = 0;
+        $self->{h1_seq} = 'initial';
+        $self->{_resp_pending} = undef;
+        $self->{response_status} = undef;
+        $self->{_response_size} = 0;
+        $self->{request_start} = undef;
+        $self->{current_request} = undef;
+        $self->{request_future} = undef;
+        $self->{current_connection_state} = undef;  # Clear for next request
+        if (my $ts = delete $self->{current_transport_state}) { $ts->_retire_callbacks }
+
+        # Whatever the application left unread of the request body is this
+        # connection's to discard before it parses anything else.
+        $self->_begin_body_discard($request);
+
+        # Check if there's more data in the buffer (pipelining)
+        if (length($self->{buffer}) > 0) {
+            $self->_try_handle_request;
+        }
+    } else {
+        # Not keeping alive - close connection
+        $self->_handle_disconnect_and_close('request_complete');
+    }
+    return;
 }
 
 sub _should_keep_alive {
@@ -6141,24 +6164,11 @@ async sub _send_http_event {
         $state->{expects_trailers} = $event->{trailers} // 0;
 
         my $status = $event->{status} // 200;
-        my $headers = $event->{headers} // [];
-        # PAGI spec — HTTP/1.1 owns Transfer-Encoding and Connection;
-        # strip any app-supplied values before they reach the wire.
-        $headers = $weak_self->_h1_strip_connection_headers($headers);
+        my ($final_headers, $has_content_length, $has_date, $has_upgrade) =
+            $weak_self->_h1_strip_connection_headers($event->{headers} // []);
 
-        # Check if we need chunked encoding (no Content-Length)
-        my $has_content_length = 0;
-        for my $h (@$headers) {
-            if (lc($h->[0]) eq 'content-length') {
-                $has_content_length = 1;
-                last;
-            }
-        }
-
-        # Add Date header, but only if the app didn't already supply one.
-        my @final_headers = @$headers;
-        unless (grep { lc($_->[0]) eq 'date' } @final_headers) {
-            push @final_headers, ['date', $weak_self->{protocol}->format_date];
+        unless ($has_date) {
+            push @$final_headers, ['date', $weak_self->{protocol}->format_date];
         }
 
         # PAGI spec Upgrade companion rule: over HTTP/1.1, a response
@@ -6167,8 +6177,8 @@ async sub _send_http_event {
         # Connection tokens -- RFC 9110 requires the pair from any
         # Upgrade sender, and the app's own Connection header was
         # stripped above. HTTP/1.0 has no upgrade mechanism.
-        if (!$state->{is_http10} && grep { lc($_->[0]) eq 'upgrade' } @final_headers) {
-            push @final_headers, ['connection', 'upgrade'];
+        if (!$state->{is_http10} && $has_upgrade) {
+            push @$final_headers, ['connection', 'upgrade'];
         }
 
         # A HEAD response, and a 204 or 304 one, ends at its header section
@@ -6183,11 +6193,11 @@ async sub _send_http_event {
             if ($state->{is_http10}) {
                 if (!$has_content_length) {
                     # No Content-Length means we can't do keep-alive
-                    push @final_headers, ['connection', 'close'];
+                    push @$final_headers, ['connection', 'close'];
                 } elsif ($state->{client_wants_keepalive} && !$state->{is_refusal}) {
                     # HTTP/1.0 client requested keep-alive and we can honor it
                     # Must explicitly acknowledge with Connection: keep-alive
-                    push @final_headers, ['connection', 'keep-alive'];
+                    push @$final_headers, ['connection', 'keep-alive'];
                 }
             }
         } else {
@@ -6200,14 +6210,14 @@ async sub _send_http_event {
         # not reuse the socket. Appended rather than replacing, because a
         # refusal that answers with 426 Upgrade Required already carries
         # the server-supplied 'upgrade' token above and needs both.
-        if ($state->{is_refusal} && !grep { lc($_->[0]) eq 'connection' && lc($_->[1]) eq 'close' } @final_headers) {
-            push @final_headers, ['connection', 'close'];
+        if ($state->{is_refusal} && !grep { lc($_->[0]) eq 'connection' && lc($_->[1]) eq 'close' } @$final_headers) {
+            push @$final_headers, ['connection', 'close'];
         }
 
         # App fields were checked before sequence advancement; additions
         # above are server-generated Date and framing/connection fields.
         my $response = $weak_self->{protocol}->_encode_response_start(
-            $status, \@final_headers, $state->{chunked}, $state->{http_version}
+            $status, $final_headers, $state->{chunked}, $state->{http_version}
         );
 
         # Buffer the headers instead of writing them now; they are flushed
@@ -7197,140 +7207,146 @@ async sub _handle_sse_request {
     my $receive = $self->_create_sse_receive($request);
     my $send = $self->_scope_sender($scope, $self->_create_sse_send($request));
 
-    my $app_failed = 0;
-    my $app_error;
+    my $caught;
+    {
+        local $@;
+        my $ok = eval {
+            await $self->{app}->($scope, $receive, $send);
+            1;
+        };
+        $caught = $@ unless $ok;
+    }
+
+    local $@;
     eval {
-        await $self->{app}->($scope, $receive, $send);
-    };
-    my $error = $@ && $self->_application_error($scope, $@);
+        $self->_finish_sse_request($request, $scope, $caught);
+        1;
+    } or $self->_connection_handler_error('HTTP/1.1', $@);
+    return;
+}
 
-    # The boundary _handle_request's tail has, for the same reason and caught
-    # the same way: this tail also resumes on the event loop's stack once the
-    # application suspends, and its Future is adopted by the same call.
-    eval {
-        return if $self->_h1_ended($scope, $error);
-        if ($error) {
-            $app_error = $error;
-            $self->_log(error => "PAGI application error (SSE): $error");
-            # If neither the stream nor a refusal has begun, answer with an HTTP
-            # error and end the scope with the error's first line. The answer
-            # marks the response started, so the no-response branch below would
-            # not run for it.
-            if (!_sse_stream_started($self->{h1_seq}) && !$self->{response_started}) {
-                $self->_stop_sse_idle_timer;
-                $self->_send_error_response(500, "Internal Server Error");
-                $self->_end_scope('server_error', detail => _detail_from_error($error));
-                return;
-            }
-            # An exception is not a clean end -- never keep the connection alive
-            # after one, exactly as the plain HTTP request path does.
-            $app_failed = 1;
-        }
-
-        # Www.pod "Application Left a Response Incomplete": a stream
-        # started via sse.start but never ended via sse.close before the
-        # application's Future resolved -- whether it returned or threw -- is an
-        # incomplete response, never stream_complete. sse.close is the scope's
-        # one way to end cleanly (Www.pod "Meaning per scope"); write no
-        # terminator the application never asserted, and never keep this
-        # connection alive afterward.
-        if (($self->{h1_seq} // '') eq 'streaming' && !$self->{sse_finished}) {
-            $self->{sse_finished} = 1;   # matches _finish_sse_stream's own guard: no terminator goes out
-            $self->_stop_sse_keepalive;
-            $self->_stop_sse_idle_timer;
-            # Client-already-gone carve-out (mirrors Application Produced No
-            # Response): if the transport is already gone, this is not an
-            # application error, and the exception (if any) was already logged
-            # above.
-            $self->_log(error => "PAGI application returned after sse.start without sse.close")
-                unless $self->{closed} || $app_failed;
-            my $sse_detail = $app_failed ? _detail_from_error($app_error)
-                           : 'sse.start without sse.close';
-            $self->{current_connection_state}->_mark_disconnected('server_error', $sse_detail)
-                if $self->{current_connection_state};
-            $self->_end_scope('server_error', detail => $sse_detail);
-            return;
-        }
-
-        # A refusal (Www.pod "Refusing the stream") answers this scope with an
-        # ordinary HTTP response instead of a stream, and it ends the connection
-        # either way. Completed, it is a clean end and its response already
-        # carried Connection: close, so keep-alive is not on offer. Abandoned
-        # before its terminal event, it is an incomplete response under
-        # "Application Left a Response Incomplete": no terminator is synthesized
-        # and the connection must not serve another request.
-        my $refusal_state = $self->{h1_seq} // '';
-        if ($refusal_state eq 'refusing' || $refusal_state eq 'refusal_complete') {
-            $self->_stop_sse_idle_timer;
-            if ($refusal_state eq 'refusing') {
-                $self->_flush_pending_headers;   # no terminator follows these
-                # Client-already-gone carve-out, as everywhere else: a request
-                # that already ended abnormally is not an application error.
-                $self->_log(error => "PAGI application returned with an incomplete response")
-                    unless $self->{closed} || $app_failed;
-                $self->_end_scope('server_error',
-                    detail => $app_failed ? _detail_from_error($app_error)
-                                          : 'refusal started but never completed');
-                return;
-            }
-            $self->{current_connection_state}->_mark_complete
-                if $self->{current_connection_state};
-            $self->_end_scope('session_complete');
-            return;
-        }
-
-        # End the stream (no-op if an explicit sse.close already finished it).
-        $self->_finish_sse_stream;
-
-        # The application produced no response at all: no sse.start, and no
-        # refusal. That is the same protocol error the plain HTTP path reports,
-        # and it must never reach the keep-alive branch below -- the client is
-        # still waiting for a response, so handing it back a connection with zero
-        # bytes written would hang it until the idle timeout, or forever when
-        # timeout => 0. Both refusal outcomes were answered above.
+sub _finish_sse_request {
+    my ($self, $request, $scope, $caught) = @_;
+    my $error = defined $caught ? $self->_application_error($scope, $caught) : undef;
+    my $text = defined $error ? PAGI::Server::_Diagnostic::text($error) : undef;
+    return if $self->_h1_ended($scope, $text);
+    if (defined $text) {
+        $self->_log(error => "PAGI application error (SSE): $text");
+        # If neither the stream nor a refusal has begun, answer with an HTTP
+        # error and end the scope with the error's first line. The answer
+        # marks the response started, so the no-response branch below would
+        # not run for it.
         if (!_sse_stream_started($self->{h1_seq}) && !$self->{response_started}) {
-            unless ($self->{closed}) {
-                $self->_log(error => "PAGI application returned without starting an SSE stream or a response");
-                $self->_send_error_response(500, "Internal Server Error");
-            }
-            $self->_end_scope('server_error', detail => 'no response was started');
+            $self->_stop_sse_idle_timer;
+            $self->_send_error_response(500, "Internal Server Error");
+            $self->_end_scope('server_error', detail => _detail_from_error($text));
             return;
         }
+    }
 
-        # Write access log entry (logs at stream end with total duration). Must
-        # precede the reset below, which clears the request it logs.
-        $self->_write_access_log;
+    # Www.pod "Application Left a Response Incomplete": a stream
+    # started via sse.start but never ended via sse.close before the
+    # application's Future resolved -- whether it returned or threw -- is an
+    # incomplete response, never stream_complete. sse.close is the scope's
+    # one way to end cleanly (Www.pod "Meaning per scope"); write no
+    # terminator the application never asserted, and never keep this
+    # connection alive afterward.
+    if (($self->{h1_seq} // '') eq 'streaming' && !$self->{sse_finished}) {
+        $self->{sse_finished} = 1;   # matches _finish_sse_stream's own guard: no terminator goes out
+        $self->_stop_sse_keepalive;
+        $self->_stop_sse_idle_timer;
+        # Client-already-gone carve-out (mirrors Application Produced No
+        # Response): if the transport is already gone, this is not an
+        # application error, and the exception (if any) was already logged
+        # above.
+        $self->_log(error => "PAGI application returned after sse.start without sse.close")
+            unless $self->{closed} || defined $text;
+        my $sse_detail = defined $text ? _detail_from_error($text)
+                       : 'sse.start without sse.close';
+        $self->{current_connection_state}->_mark_disconnected('server_error', $sse_detail)
+            if $self->{current_connection_state};
+        $self->_end_scope('server_error', detail => $sse_detail);
+        return;
+    }
 
-        # Notify server that request completed (for max_requests tracking). One
-        # call site covers both fates below (keep-alive and close) -- the SSE
-        # "request" completes here, when the stream ends, not at sse.start.
-        $self->{server}->_on_request_complete if $self->{server};
-
-        # Design section 11.6: a CLEAN end -- a stream that never started, or a
-        # started stream properly ended with sse.close (the incomplete-response
-        # branch above already intercepted a bare return with no sse.close, which
-        # is never clean; both refusal outcomes closed the connection above) -- honors the "Connection: keep-alive"
-        # header the server itself emitted on sse.start; the terminator is written
-        # above and the connection returns to ordinary request handling.
-        # Keep-alive still yields to the usual overrides: an application
-        # exception, a transport already gone (client disconnect, timeout, write
-        # error, server shutdown), a client "Connection: close", and HTTP/1.0
-        # semantics.
-        if (!$app_failed && !$self->{closed} && $self->_should_keep_alive($request)) {
-            $self->_reset_after_sse_stream($request);
+    # A refusal (Www.pod "Refusing the stream") answers this scope with an
+    # ordinary HTTP response instead of a stream, and it ends the connection
+    # either way. Completed, it is a clean end and its response already
+    # carried Connection: close, so keep-alive is not on offer. Abandoned
+    # before its terminal event, it is an incomplete response under
+    # "Application Left a Response Incomplete": no terminator is synthesized
+    # and the connection must not serve another request.
+    my $refusal_state = $self->{h1_seq} // '';
+    if ($refusal_state eq 'refusing' || $refusal_state eq 'refusal_complete') {
+        $self->_stop_sse_idle_timer;
+        if ($refusal_state eq 'refusing') {
+            $self->_flush_pending_headers;   # no terminator follows these
+            # Client-already-gone carve-out, as everywhere else: a request
+            # that already ended abnormally is not an application error.
+            $self->_log(error => "PAGI application returned with an incomplete response")
+                unless $self->{closed} || defined $text;
+            $self->_end_scope('server_error',
+                detail => defined $text ? _detail_from_error($text)
+                                      : 'refusal started but never completed');
             return;
         }
+        $self->{current_connection_state}->_mark_complete
+            if $self->{current_connection_state};
+        $self->_end_scope('session_complete');
+        return;
+    }
 
-        # The application ended this stream itself with sse.close: the connection
-        # ends under the reason it gave, or under the token that names the
-        # application as the closer. Anything else reaching here is an ordinary
-        # stream completion.
-        my $end_reason = (($self->{h1_seq} // '') eq 'closed')
-                       ? $self->_end_reason($self, 'app_closed')
-                       : 'stream_complete';
-        $self->_handle_disconnect_and_close($end_reason);
-    };
-    $self->_connection_handler_error('HTTP/1.1', $@) if $@;
+    # End the stream (no-op if an explicit sse.close already finished it).
+    $self->_finish_sse_stream;
+
+    # The application produced no response at all: no sse.start, and no
+    # refusal. That is the same protocol error the plain HTTP path reports,
+    # and it must never reach the keep-alive branch below -- the client is
+    # still waiting for a response, so handing it back a connection with zero
+    # bytes written would hang it until the idle timeout, or forever when
+    # timeout => 0. Both refusal outcomes were answered above.
+    if (!_sse_stream_started($self->{h1_seq}) && !$self->{response_started}) {
+        unless ($self->{closed}) {
+            $self->_log(error => "PAGI application returned without starting an SSE stream or a response");
+            $self->_send_error_response(500, "Internal Server Error");
+        }
+        $self->_end_scope('server_error', detail => 'no response was started');
+        return;
+    }
+
+    # Write access log entry (logs at stream end with total duration). Must
+    # precede the reset below, which clears the request it logs.
+    $self->_write_access_log;
+
+    # Notify server that request completed (for max_requests tracking). One
+    # call site covers both fates below (keep-alive and close) -- the SSE
+    # "request" completes here, when the stream ends, not at sse.start.
+    $self->{server}->_on_request_complete if $self->{server};
+
+    # Design section 11.6: a CLEAN end -- a stream that never started, or a
+    # started stream properly ended with sse.close (the incomplete-response
+    # branch above already intercepted a bare return with no sse.close, which
+    # is never clean; both refusal outcomes closed the connection above) -- honors the "Connection: keep-alive"
+    # header the server itself emitted on sse.start; the terminator is written
+    # above and the connection returns to ordinary request handling.
+    # Keep-alive still yields to the usual overrides: an application
+    # exception, a transport already gone (client disconnect, timeout, write
+    # error, server shutdown), a client "Connection: close", and HTTP/1.0
+    # semantics.
+    if (!defined $text && !$self->{closed} && $self->_should_keep_alive($request)) {
+        $self->_reset_after_sse_stream($request);
+        return;
+    }
+
+    # The application ended this stream itself with sse.close: the connection
+    # ends under the reason it gave, or under the token that names the
+    # application as the closer. Anything else reaching here is an ordinary
+    # stream completion.
+    my $end_reason = (($self->{h1_seq} // '') eq 'closed')
+                   ? $self->_end_reason($self, 'app_closed')
+                   : 'stream_complete';
+    $self->_handle_disconnect_and_close($end_reason);
+    return;
 }
 
 # Idempotently end an SSE stream: write the chunked terminator (HTTP/1.1) and
@@ -7787,124 +7803,134 @@ async sub _handle_websocket_request {
     my $receive = $self->_create_websocket_receive($request);
     my $send = $self->_scope_sender($scope, $self->_create_websocket_send($request));
 
+    my $caught;
+    {
+        local $@;
+        my $ok = eval {
+            await $self->{app}->($scope, $receive, $send);
+            1;
+        };
+        $caught = $@ unless $ok;
+    }
+
+    local $@;
     eval {
-        await $self->{app}->($scope, $receive, $send);
-    };
-    my $error = $@ && $self->_application_error($scope, $@);
+        $self->_finish_websocket_request($scope, $caught);
+        1;
+    } or $self->_connection_handler_error('HTTP/1.1', $@);
+    return;
+}
 
-    # The boundary _handle_request's tail has, for the same reason and caught
-    # the same way: this tail also resumes on the event loop's stack once the
-    # application suspends, and its Future is adopted by the same call.
-    eval {
-        return if $self->_h1_ended($scope, $error);
-        my $app_failed = 0;
-        if ($error) {
-            $self->_log(error => "PAGI application error (WebSocket): $error");
-            # If neither the handshake nor a refusal response has begun, answer
-            # with an HTTP error and end the scope with the error's first line;
-            # once a refusal has started there is no room on the wire for a
-            # second response. The answer marks the response started, so the
-            # no-response branch below would not run for it.
-            if (!_ws_handshake_accepted($self->{h1_seq}) && !$self->{response_started}) {
-                $self->_send_error_response(500, "Internal Server Error");
-                $self->_end_scope('server_error', detail => _detail_from_error($error));
-                return;
-            }
-            $app_failed = 1;
-        }
-
-        # A refusal abandoned before its terminal event is an incomplete response
-        # (Www.pod "Application Left a Response Incomplete", which names the
-        # refusal case first): no terminator is synthesized, the connection ends,
-        # and the scope reports server_error. A completed refusal falls through to
-        # the clean-end mark below.
-        if (($self->{h1_seq} // '') eq 'refusing') {
-            $self->_flush_pending_headers;   # no terminator follows these
-            $self->_log(error => "PAGI application returned with an incomplete response")
-                unless $self->{closed} || $app_failed;
-            $self->_end_scope('server_error',
-                detail => $app_failed ? _detail_from_error($error)
-                                      : 'refusal started but never completed');
-            return;
-        }
-
-        # Www.pod "Meaning per scope": returning from a websocket scope without
-        # websocket.accept or a refusal is governed by "Application Produced No
-        # Response" -- the 500 backstop, its log, and its client-gone carve-out,
-        # exactly as on an http or sse scope. Until sub-spec 0.6 a pre-accept
-        # websocket.close answered such a client with a 403; that event is now out
-        # of sequence, so nothing else covers this path and the client would be
-        # left waiting. _send_error_response is a no-op once a response started,
-        # so an exception already answered above cannot produce a second one.
+sub _finish_websocket_request {
+    my ($self, $scope, $caught) = @_;
+    my $error = defined $caught ? $self->_application_error($scope, $caught) : undef;
+    my $text = defined $error ? PAGI::Server::_Diagnostic::text($error) : undef;
+    return if $self->_h1_ended($scope, $text);
+    if (defined $text) {
+        $self->_log(error => "PAGI application error (WebSocket): $text");
+        # If neither the handshake nor a refusal response has begun, answer
+        # with an HTTP error and end the scope with the error's first line;
+        # once a refusal has started there is no room on the wire for a
+        # second response. The answer marks the response started, so the
+        # no-response branch below would not run for it.
         if (!_ws_handshake_accepted($self->{h1_seq}) && !$self->{response_started}) {
-            unless ($self->{closed}) {
-                $self->_log(error => "PAGI application returned without accepting the WebSocket or refusing the handshake")
-                    unless $app_failed;
-                $self->_send_error_response(500, "Internal Server Error");
-            }
-            $self->_end_scope('server_error', detail => 'no response was started');
+            $self->_send_error_response(500, "Internal Server Error");
+            $self->_end_scope('server_error', detail => _detail_from_error($text));
             return;
         }
+    }
 
-        # WebSocket closing handshake in progress (Www.pod L831-834, L857-869):
-        # the terminal outcome is decided by _resolve_h1_ws_closing at the
-        # server-owned transport closure, NOT here at app-return, for BOTH
-        # initiators. Return, leaving that resolution -- and the access log it
-        # writes -- to run:
-        #   ws_closing    (app-initiated) the app sent its Close and the scope is
-        #                 waiting for the peer + transport, under the close
-        #                 deadline (arm-before-cancel guarantees a live deadline
-        #                 whenever ws_closing is set);
-        #   ws_peer_closed (peer-initiated) the peer completed a valid Close, the
-        #                 server sent its reciprocal Close and initiated the
-        #                 transport close (no deadline was armed).
-        # Either way the transport close was initiated in the Close parser, so
-        # on_closed drives the resolution independently of this return. Were this
-        # gated on !closed, a resolution that already completed (deadline / peer
-        # Close + transport closure / transport drop) while the handler was still
-        # parked would let the tail run the access log and request accounting a
-        # SECOND time when the handler finally returns (duplicate access-log line,
-        # max_requests over-count).
-        return if $self->{ws_closing} || $self->{ws_peer_closed};
+    # A refusal abandoned before its terminal event is an incomplete response
+    # (Www.pod "Application Left a Response Incomplete", which names the
+    # refusal case first): no terminator is synthesized, the connection ends,
+    # and the scope reports server_error. A completed refusal falls through to
+    # the clean-end mark below.
+    if (($self->{h1_seq} // '') eq 'refusing') {
+        $self->_flush_pending_headers;   # no terminator follows these
+        $self->_log(error => "PAGI application returned with an incomplete response")
+            unless $self->{closed} || defined $text;
+        $self->_end_scope('server_error',
+            detail => defined $text ? _detail_from_error($text)
+                                  : 'refusal started but never completed');
+        return;
+    }
 
-        # Teardown writes the access record once the outcome is known.
-        $self->{server}->_on_request_complete if $self->{server};
-
-        if (my $cs = $self->{current_connection_state}) {
-            if (_ws_handshake_accepted($self->{h1_seq})
-                && !PAGI::Server::EventValidator::scope_send_clean('websocket', $self->{h1_seq})
-                && !$self->{ws_peer_closed}
-                && !$self->{closed}) {
-                # App returned from an accepted socket without a closing
-                # handshake: an incomplete response (Www.pod "Application Left a
-                # Response Incomplete"). Close with 1011, report server_error,
-                # log; never a clean end. The guard asks the three facts the
-                # clean-end test asks: the handshake was accepted, the
-                # application's own send state never reached a clean end, and no
-                # peer Close frame validated. _send_close_frame records the code;
-                # flushed by _close's close_when_empty before the socket closes.
-                $self->_send_close_frame(1011, '');
-                $self->_record_end($self, reason => 'server_error');
-                # A failure was logged above, and its first line is the detail.
-                $self->_log(error => "PAGI application returned from an accepted WebSocket without a closing handshake")
-                    unless $app_failed;
-                $self->_handle_disconnect_and_close('server_error',
-                    detail => $app_failed ? _detail_from_error($error)
-                                          : 'accepted socket left without a closing handshake');
-                return;
-            }
-            # A clean end reaching THIS mark is a completed refusal: a WebSocket
-            # closing handshake (either initiator) returned above once its peer
-            # Close validated, so its clean end is owned by _resolve_h1_ws_closing
-            # at the server-driven transport closure, not by this tail.
-            $cs->_mark_complete
-                if (($self->{h1_seq} // '') eq 'refusal_complete');
+    # Www.pod "Meaning per scope": returning from a websocket scope without
+    # websocket.accept or a refusal is governed by "Application Produced No
+    # Response" -- the 500 backstop, its log, and its client-gone carve-out,
+    # exactly as on an http or sse scope. Until sub-spec 0.6 a pre-accept
+    # websocket.close answered such a client with a 403; that event is now out
+    # of sequence, so nothing else covers this path and the client would be
+    # left waiting. _send_error_response is a no-op once a response started,
+    # so an exception already answered above cannot produce a second one.
+    if (!_ws_handshake_accepted($self->{h1_seq}) && !$self->{response_started}) {
+        unless ($self->{closed}) {
+            $self->_log(error => "PAGI application returned without accepting the WebSocket or refusing the handshake")
+                unless defined $text;
+            $self->_send_error_response(500, "Internal Server Error");
         }
+        $self->_end_scope('server_error', detail => 'no response was started');
+        return;
+    }
 
-        # Close connection after WebSocket session ends
-        $self->_handle_disconnect_and_close('session_complete');
-    };
-    $self->_connection_handler_error('HTTP/1.1', $@) if $@;
+    # WebSocket closing handshake in progress (Www.pod L831-834, L857-869):
+    # the terminal outcome is decided by _resolve_h1_ws_closing at the
+    # server-owned transport closure, NOT here at app-return, for BOTH
+    # initiators. Return, leaving that resolution -- and the access log it
+    # writes -- to run:
+    #   ws_closing    (app-initiated) the app sent its Close and the scope is
+    #                 waiting for the peer + transport, under the close
+    #                 deadline (arm-before-cancel guarantees a live deadline
+    #                 whenever ws_closing is set);
+    #   ws_peer_closed (peer-initiated) the peer completed a valid Close, the
+    #                 server sent its reciprocal Close and initiated the
+    #                 transport close (no deadline was armed).
+    # Either way the transport close was initiated in the Close parser, so
+    # on_closed drives the resolution independently of this return. Were this
+    # gated on !closed, a resolution that already completed (deadline / peer
+    # Close + transport closure / transport drop) while the handler was still
+    # parked would let the tail run the access log and request accounting a
+    # SECOND time when the handler finally returns (duplicate access-log line,
+    # max_requests over-count).
+    return if $self->{ws_closing} || $self->{ws_peer_closed};
+
+    # Teardown writes the access record once the outcome is known.
+    $self->{server}->_on_request_complete if $self->{server};
+
+    if (my $cs = $self->{current_connection_state}) {
+        if (_ws_handshake_accepted($self->{h1_seq})
+            && !PAGI::Server::EventValidator::scope_send_clean('websocket', $self->{h1_seq})
+            && !$self->{ws_peer_closed}
+            && !$self->{closed}) {
+            # App returned from an accepted socket without a closing
+            # handshake: an incomplete response (Www.pod "Application Left a
+            # Response Incomplete"). Close with 1011, report server_error,
+            # log; never a clean end. The guard asks the three facts the
+            # clean-end test asks: the handshake was accepted, the
+            # application's own send state never reached a clean end, and no
+            # peer Close frame validated. _send_close_frame records the code;
+            # flushed by _close's close_when_empty before the socket closes.
+            $self->_send_close_frame(1011, '');
+            $self->_record_end($self, reason => 'server_error');
+            # A failure was logged above, and its first line is the detail.
+            $self->_log(error => "PAGI application returned from an accepted WebSocket without a closing handshake")
+                unless defined $text;
+            $self->_handle_disconnect_and_close('server_error',
+                detail => defined $text ? _detail_from_error($text)
+                                      : 'accepted socket left without a closing handshake');
+            return;
+        }
+        # A clean end reaching THIS mark is a completed refusal: a WebSocket
+        # closing handshake (either initiator) returned above once its peer
+        # Close validated, so its clean end is owned by _resolve_h1_ws_closing
+        # at the server-driven transport closure, not by this tail.
+        $cs->_mark_complete
+            if (($self->{h1_seq} // '') eq 'refusal_complete');
+    }
+
+    # Close connection after WebSocket session ends
+    $self->_handle_disconnect_and_close('session_complete');
+    return;
 }
 
 sub _create_websocket_scope {
@@ -8895,11 +8921,12 @@ sub _hand_on {
         my $wake = $next->{waiting};
         # Waking runs the application's callbacks on the sends that finish;
         # one that dies must not strand the sends still waiting.
+        local $@;
         next if eval { $wake->done; 1 };
-        my $error = $@;
-        chomp $error;
-        $conn->_log(error => "PAGI application error in a callback on a send's Future: $error")
-            if $conn;
+        next unless $conn;
+        my $text = PAGI::Server::_Diagnostic::text($@);
+        chomp $text;
+        $conn->_log(error => "PAGI application error in a callback on a send's Future: $text");
     }
     return;
 }
