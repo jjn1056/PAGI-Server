@@ -1,15 +1,15 @@
-# Checkout integration only. Run from PAGI-Server with
+# Checkout integration only. Use PAGI main and PAGI-Tools branch
+# feature/rebuild-headers-and-streams (checked out as PAGI-Tools-rebuild).
+# Run from PAGI-Server with the dependencies of all three projects installed.
 # prove -I../PAGI/lib -I../PAGI-Tools-rebuild/lib -lv xt/tools-send-lifetime.t
 use v5.24;
 use warnings;
 use Test2::V0;
-use FindBin;
 use IO::Async::Loop;
 use IO::Socket::INET;
 use Protocol::WebSocket::Frame;
 use Socket qw(SO_RCVBUF);
 use Time::HiRes qw(time);
-use Future::IO;
 use Future;
 use Future::AsyncAwait;
 use PAGI::Server;
@@ -62,7 +62,10 @@ sub with_peer {
         app => sub {
             my ($scope, $receive, $send) = @_;
             die "unsupported scope\n" unless $scope->{type} eq $type;
-            $scope->{'pagi.connection'}->on_end(sub { $obs->{ended} = 1 });
+            $scope->{'pagi.connection'}->on_end(sub {
+                $obs->{reason} = shift;
+                $obs->{ended} = 1;
+            });
             my $record = sub {
                 push @{$obs->{events}}, $_[0]{type};
                 return $send->(@_);
@@ -94,6 +97,7 @@ sub with_peer {
     async sub produce {
         my ($self, $writer) = @_;
         await $writer->pipe_from($self);
+        $self->{pipe_finished} = 1;
         await $self->{required} if $self->{required};
     }
     sub next_chunk {
@@ -206,26 +210,45 @@ for my $case (qw(http raw sse websocket)) {
     }
 }
 
-for my $chunks (0, 1) {
-    subtest "HTTP disconnect while idle after $chunks chunks" => sub {
+sub check_idle_read {
+    my ($chunks, $owner) = @_;
+    subtest "HTTP disconnect during $owner read after $chunks chunks" => sub {
         my ($read, $required) = (Future->new, Future->new);
-        my $pulls;
+        my ($pulls, $body);
         with_peer(http => sub {
-            my ($obs, @args) = @_;
-            my $body = bless {
+            my ($obs, $scope, $receive, $send) = @_;
+            # Only the owner may cancel a private read. Translate its
+            # cancellation to EOF so produce can await its required work.
+            if ($owner eq 'private') {
+                $scope->{'pagi.connection'}->on_end(sub { $read->cancel });
+            }
+            $body = bless {
                 closed => $obs->{closed}, required => $required,
                 read => sub {
                     $pulls = shift;
-                    return $pulls <= $chunks ? Future->done('hello') : $read;
+                    return Future->done('hello') if $pulls <= $chunks;
+                    return $read if $owner eq 'shared';
+                    return Future->wait_all($read)->then(sub {
+                        return $read->is_cancelled ? Future->done(undef) : $read;
+                    });
                 },
             }, 'Local::Body';
-            return PAGI::Response::Stream->new(body => $body)->call(@args);
+            return PAGI::Response::Stream->new(body => $body)->call($scope, $receive, $send);
         }, sub {
             my ($peer, $obs) = @_;
             read_until($peer, $payload{http}, 'peer got the first chunk') if $chunks;
             wait_for(sub { $pulls && $pulls == $chunks + 1 }, 'producer parked on next read');
             close $peer;
-            wait_for(sub { $obs->{ended} && $read->is_cancelled }, 'idle read cancelled at scope end');
+            wait_for(sub { $obs->{ended} }, 'scope ended');
+            if ($owner eq 'private') {
+                ok $read->is_cancelled, 'owner cancelled its private read';
+            } else {
+                ok !$read->is_ready, 'disconnect left the shared read pending';
+                ok !$body->{pipe_finished}, 'pipe still waiting for shared read';
+                $read->done('discard these bytes') unless $read->is_ready;
+            }
+            wait_for(sub { $body->{pipe_finished} }, 'pipe returned after read settled');
+            is $pulls, $chunks + 1, 'no further read';
             ok !$required->is_ready && !$obs->{app}->is_ready, 'required work still pending';
             is $obs->{closed}, [], 'cleanup waits for required work';
             $required->done unless $required->is_ready;
@@ -235,6 +258,11 @@ for my $chunks (0, 1) {
             is $obs->{events}, $chunks ? $events{http} : [], 'no fallback or final event';
         });
     };
+}
+
+for my $chunks (0, 1) {
+    check_idle_read($chunks, 'private');
+    check_idle_read($chunks, 'shared');
 }
 
 subtest 'HTTP pipe holds off the next read under real socket backpressure' => sub {
@@ -259,26 +287,56 @@ subtest 'HTTP pipe holds off the next read under real socket backpressure' => su
         is $body->{pulls}, $pulls, 'no speculative pull while blocked';
         close $peer;
         wait_for(sub { $obs->{ended} && $obs->{app}->is_ready }, 'application released');
-        ok $pending->is_done && $obs->{app}->is_done;
+        ok defined($obs->{reason}), 'scope ended abnormally';
+        for my $pair (['blocked send', $pending], ['application', $obs->{app}]) {
+            my ($label, $future) = @$pair;
+            ok $future->is_failed, "$label failed" or next;
+            my (undef, $category, $reason) = $future->failure;
+            is [$category, $reason], ['pagi.disconnected', $obs->{reason}],
+                "$label reports the scope's disconnect reason";
+        }
         is $body->{pulls}, $pulls, 'no further pull after disconnect';
         is $obs->{closed}, ['disconnected'];
     });
 };
 
-# Use the published upload handler. Control only its interval so the test
-# can put a tick between middleware receiving 3 and the application seeing it.
-{
-    package Local::Upload;
-    our $handler = do "$FindBin::Bin/../../PAGI/examples/20-streaming-echo/app.pl" or die $@ || $!;
+# A test-controlled clock races a single outstanding receive. When a tick
+# wins, wait_any cancels only the observer and the same receive races again.
+async sub upload_with_ticks {
+    my ($receive, $send, $new_timer) = @_;
+    my ($ticks, $count, $total) = (0, 0, 0);
+    await $send->({type => 'http.response.start', status => 200, headers => []});
+    my $input;
+    while (1) {
+        $input //= $receive->();
+        my $timer = $new_timer->();
+        await Future->wait_any($input->without_cancel, $timer);
+        if ($timer->is_done) {
+            ++$ticks;
+            await $send->({type => 'http.response.body', more => 1,
+                body => "tick $ticks: $count numbers so far\n"});
+            next;
+        }
+        my $event = $input->get;
+        undef $input;
+        die "unexpected upload event" unless $event->{type} eq 'http.request';
+        for my $number (split /\n/, $event->{body} // '') {
+            ++$count;
+            $total += $number;
+            await $send->({type => 'http.response.body', more => 1,
+                body => "got $number, total $total\n"});
+        }
+        last unless $event->{more};
+    }
+    await $send->({type => 'http.response.body', more => 0,
+        body => "done: $count numbers, total $total\n"});
 }
+
 for my $result (qw(success failure)) {
     subtest "HTTP receive middleware delayed across a tick ($result)" => sub {
         my ($held, $reads, @timers);
         my $audit = Future->new;
-        my $sleep = Future::IO->can('sleep');
-        no warnings 'redefine';
-        local *Future::IO::sleep = sub {
-            return $sleep->(@_) unless caller eq 'Local::Upload';
+        my $new_timer = sub {
             push @timers, Future->new;
             return $timers[-1];
         };
@@ -293,7 +351,7 @@ for my $result (qw(success failure)) {
                 }
                 return $event;
             };
-            return $Local::Upload::handler->($scope, $wrapped, $send);
+            return upload_with_ticks($wrapped, $send, $new_timer);
         }, sub {
             my ($peer, $obs) = @_;
             wait_for(sub { $held && @timers }, 'middleware holds first chunk');
