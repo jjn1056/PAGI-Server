@@ -177,6 +177,10 @@ sub low_water_mark {
 C<on_high_water> and C<on_drain> each return a registration. Ignore
 both return values for a source that lasts for the whole stream. If you
 switch feeds, remove both callbacks before releasing the old feed.
+The server detaches both sets of callbacks when it retires the transport.
+An already armed drain can still deliver its final low-water crossing.
+Dropping a pending drain on disconnect releases its listeners silently.
+Registrations made on a retired handle are inert.
 
     my $high  = $transport->on_high_water(sub { $feed->pause });
     my $drain = $transport->on_drain(sub { $feed->resume });
@@ -204,6 +208,7 @@ registration order with no arguments. See L</Callback registrations>.
 
 sub on_high_water {
     my ($self, $cb) = @_;
+    return PAGI::Server::_Registration->new() if $self->{_retired};
     my $registration = PAGI::Server::_Registration->new(
         $self->{_high_water_callbacks} //= {}, ++$self->{_serial}, $cb,
     );
@@ -240,6 +245,7 @@ cleanup in the handler.
 
 sub on_drain {
     my ($self, $cb) = @_;
+    return PAGI::Server::_Registration->new() if $self->{_retired};
     return PAGI::Server::_Registration->new(
         $self->{_drain_callbacks} //= {}, ++$self->{_serial}, $cb,
     );
@@ -256,9 +262,24 @@ below the low mark. Edge-triggered and idempotent while above.
 
 =cut
 
+# A callback can capture the scope that owns this handle. Detach both
+# registries before releasing captures, including during reentrant teardown.
+sub _retire_callbacks {
+    my ($self) = @_;
+    # Registries are allocated lazily. Absence alone cannot signal retirement.
+    $self->{_retired} = 1;
+    return unless $self->{_serial};
+    my ($high, $drain) = delete @$self{qw(_high_water_callbacks _drain_callbacks)};
+    # _fire may still have a reference to the registry being delivered.
+    %$high = () if $high;
+    # An outstanding drain owns its registry until delivery or cancellation.
+    %$drain = () if $drain && !$self->{_above_high};
+}
+
 sub _check_watermarks {
     my ($self) = @_;
 
+    return if $self->{_retired};
     return if $self->{_above_high};     # already armed; waiting for drain
 
     my $high = $self->high_water_mark;
@@ -270,12 +291,13 @@ sub _check_watermarks {
 
     # Arm drain detection through the source: when the buffer falls below the
     # low mark, fire on_drain and re-arm the cycle.
+    return if $self->{_retired};  # a high-water listener can retire us
     return unless $self->{_h1} || $self->{_arm_drain};
-    weaken(my $weak = $self);
+    # A pending drain owns its listeners until delivery or cancellation.
+    my $drain = $self->{_drain_callbacks} //= {};
     my $fire = sub {
-        return unless $weak;
-        $weak->{_above_high} = 0;
-        $weak->_fire($weak->{_drain_callbacks});
+        $self->{_above_high} = 0;
+        $self->_fire($drain);
     };
     if ($self->{_h1}) { $self->{_h1}->_arm_h1_drain($fire) }
     else { $self->{_arm_drain}->($fire) }

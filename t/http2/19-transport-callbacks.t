@@ -1,4 +1,5 @@
 use strict;
+use Scalar::Util qw(weaken);
 use warnings;
 use Test2::V0;
 use IO::Async::Loop;
@@ -89,6 +90,7 @@ sub pump {
 }
 
 subtest 'on_high_water and on_drain fire on an h2 streaming response' => sub {
+    my $weak_scope;
     my ($hit_high, $hit_drain) = (0, 0);
 
     my $app = async sub {
@@ -96,7 +98,8 @@ subtest 'on_high_water and on_drain fire on an h2 streaming response' => sub {
         await $receive->();
 
         my $t = $scope->{'pagi.transport'};
-        $t->on_high_water(sub { $hit_high++ });
+        weaken($weak_scope = $scope);
+        $t->on_high_water(sub { $hit_high++ if $scope->{type} eq 'http' });
         $t->on_drain(sub     { $hit_drain++ });
 
         await $send->({
@@ -131,6 +134,8 @@ subtest 'on_high_water and on_drain fire on an h2 streaming response' => sub {
     ok($stream_closed, 'stream completed and closed');
     ok($hit_high,  'on_high_water fired when the queue exceeded the high mark');
     ok($hit_drain, 'on_drain fired once nghttp2 drained the queue below the low mark');
+
+    ok(!defined $weak_scope, 'high-water callback released with the stream');
 
     $stream_io->close_now;
     $loop->remove($server);

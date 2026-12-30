@@ -13,7 +13,7 @@ use PAGI::Server::Protocol::HTTP1;
 # writable again. This exercises the real app-return reset, not just factories.
 subtest 'a saved send stays terminal across keep-alive requests' => sub {
     plan skip_all => 'socket integration is not supported on Windows' if $^O eq 'MSWin32';
-    my ($old_send, $late_failed);
+    my ($old_send, $late_failed, $first_scope);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         die 'HTTP only' unless $scope->{type} eq 'http';
@@ -23,6 +23,8 @@ subtest 'a saved send stays terminal across keep-alive requests' => sub {
             $late->failure if $late_failed;
         } else {
             $old_send = $send;
+            weaken($first_scope = $scope);
+            $scope->{'pagi.transport'}->on_drain(sub { $scope->{path} });
         }
         await $send->({type=>'http.response.start',status=>200,headers=>[['content-length','2']]});
         await $send->({type=>'http.response.body',body=>'ok',more=>0});
@@ -46,6 +48,7 @@ subtest 'a saved send stays terminal across keep-alive requests' => sub {
         }
         like($wire, qr/\AHTTP\/1\.1 200[^\r]*\r\n.*\r\n\r\nok\z/s, "response $i remains intact");
     }
+    ok(!defined $first_scope, 'drain callback released before connection teardown');
     ok($late_failed, 'old send rejects a second start after the transport is reused');
     close $sock;
     $server->shutdown->get;
