@@ -1663,8 +1663,10 @@ sub _h2_on_close {
 sub _h2_dispatch_stream {
     my ($self, $stream_id) = @_;
 
+    # Close may have run since dispatch was queued. Its cleanup is already
+    # complete even though the stream entry awaits deferred removal.
     my $stream_state = $self->{h2_streams}{$stream_id};
-    return unless $stream_state;
+    return unless $stream_state && !$stream_state->{h2_closed};
 
     my ($scope, $receive, $send);
 

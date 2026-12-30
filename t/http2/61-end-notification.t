@@ -1,6 +1,7 @@
 use strict;
 use warnings;
 use Test2::V0;
+use Scalar::Util qw(weaken);
 use IO::Async::Loop;
 use IO::Async::Stream;
 use Future;
@@ -151,6 +152,44 @@ for my $type ('http', 'sse') {
         $sibling->done('ok') unless $sibling->is_ready;
         ok pump_until(sub { $obs{finished} }), 'sibling completed';
         is $obs{finished}, 'ok';
+        stop_server($server);
+    };
+}
+
+# Exercise the callback boundary directly. Both dispatch and retirement run
+# later, so check ownership after the registry entry has actually gone.
+for my $case (
+    [http => undef], [sse => undef], [websocket => undef],
+    [http => 'disconnect_future'], [http => 'end_future'],
+) {
+    my ($type, $observer) = @$case;
+    subtest "$type closed before dispatch, " . ($observer // 'immediate return') => sub {
+        my $started = 0;
+        my ($peer, $server, $conn) = create_h2_connection(async sub {
+            my ($scope) = @_;
+            ++$started;
+            await $scope->{'pagi.connection'}->$observer() if $observer;
+        });
+        my $pseudo = { ':method' => 'GET', ':path' => '/', ':scheme' => 'https',
+                       ':authority' => 'localhost' };
+        if ($type eq 'websocket') {
+            $pseudo->{':method'} = 'CONNECT';
+            $pseudo->{':protocol'} = 'websocket';
+        }
+        my $headers = $type eq 'sse' ? [['accept', 'text/event-stream']] : [];
+        $conn->_h2_on_request(1, $pseudo, $headers, 0);
+        my $stream = $conn->{h2_streams}{1};
+        ok defined($stream), 'stream registered';
+        weaken($stream);
+        $conn->_h2_on_close(1, 8, 1);
+        ok pump_until(sub { !exists $conn->{h2_streams}{1} }), 'stream retired';
+        is $started, 0, 'no application scope started after close';
+        ok !defined($stream), 'transport does not retain retired stream';
+        $conn->_handle_disconnect_and_close;
+        close $peer;
+        weaken($conn);
+        is scalar(keys %{$server->{_scope_futures} // {}}), 0, 'no stranded app';
+        ok !defined($conn), 'connection released before server shutdown';
         stop_server($server);
     };
 }
