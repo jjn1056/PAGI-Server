@@ -1,0 +1,6 @@
+MANIFEST
+Makefile.PL
+README.md
+XS.xs
+lib/PAGI/Server/XS.pm
+t/headers.t

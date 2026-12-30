@@ -5628,6 +5628,16 @@ __END__
 
 =head1 PERFORMANCE
 
+=head2 Optional response header validation
+
+Set C<PAGI_SERVER_XS=1> before loading the server to use
+L<PAGI::Server::XS> 0.002 or later for HTTP response start headers.
+An explicit opt-in requires a working installation at startup.
+The default is Perl. Invalid or unsupported inputs always go through
+the Perl validator for the same checks and diagnostics. Serialization
+and event sequencing stay in Perl. This setting is independent of
+C<PAGI_FUTURE_XS>.
+
 =head2 Future::XS
 
 Opt-in, and it needs Future::XS 0.16 or later. Set C<PAGI_FUTURE_XS=1>, or
