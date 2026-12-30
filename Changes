@@ -2,6 +2,10 @@
 
 Unreleased
 
+  - Reuse the pending idle timer across requests. An earlier wakeup
+    checks the current deadline before closing an idle connection.
+    This reduces timer queue work on busy keep-alive connections.
+
   - The runner leaves middleware to the application in every environment.
     Remove --default-middleware, --no-default-middleware and the
     default_middleware constructor option. Add any linting explicitly.

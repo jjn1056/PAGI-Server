@@ -583,15 +583,10 @@ sub start {
     );
 }
 
-# Arm the idle timeout. Called once at connection setup (before any request
-# has completed on this connection) and again whenever a long-lived mode
-# that removed the timer (SSE) hands the connection back to ordinary
-# keep-alive request handling, or a plain request completes and the
-# connection stays open awaiting the next one. The same timer instance
-# serves both cases (it is only reset, never re-created, by ordinary reads);
-# on_expire decides its reason token at fire time from _served_a_request,
-# per the spec's split between idle_timeout (nothing has arrived yet) and
-# keepalive_timeout (a request already completed on this connection).
+# The idle deadline is authoritative. A queued alarm is only a wakeup:
+# it can be earlier than the current deadline, or fire during a pause.
+# Keep it queued across short requests to avoid removing and reinserting
+# a timer on every turn. SSE and WebSocket transitions still remove it.
 sub _start_idle_timer {
     my ($self) = @_;
 
@@ -599,13 +594,30 @@ sub _start_idle_timer {
     return unless $self->{timeout} && $self->{timeout} > 0 && $self->{server};
 
     weaken(my $weak_self = $self);
-
+    my $deadline = Time::HiRes::time() + $self->{timeout};
+    $self->{_idle_deadline} = $self->{_idle_wakeup} = $deadline;
+    # EV dispatches same-turn callbacks in a different order if we leave
+    # the countdown queued during a handler (pipelined on_complete).
+    my $loop = $self->{server}->loop;
+    $self->{_idle_eager} = $loop && $loop->isa('IO::Async::Loop::EV');
     my $timer = IO::Async::Timer::Countdown->new(
         delay => $self->{timeout},
         on_expire => sub {
-            return unless $weak_self;
-            return if $weak_self->{closed};
-            # Close idle connection
+            my ($alarm) = @_;
+            return unless $weak_self && !$weak_self->{closed};
+            return unless $weak_self->{idle_timer} && $weak_self->{idle_timer} == $alarm;
+
+            $weak_self->{_idle_wakeup} = undef;
+            my $due = $weak_self->{_idle_deadline};
+            return unless defined $due;  # paused until the client has the turn
+            my $remaining = $due - Time::HiRes::time();
+            if ($remaining > 0) {
+                $weak_self->{_idle_wakeup} = $due;
+                $alarm->configure(delay => $remaining);
+                $alarm->start;
+                return;
+            }
+
             my $reason = $weak_self->{_served_a_request} ? 'keepalive_timeout' : 'idle_timeout';
             $weak_self->_handle_disconnect_and_close($reason,
                 detail => "no traffic for $weak_self->{timeout}s");
@@ -618,37 +630,42 @@ sub _start_idle_timer {
 
 sub _reset_idle_timer {
     my ($self) = @_;
-
     return unless $self->{idle_timer};
 
-    # Debounce: rescheduling the IO::Async countdown on every read is costly
-    # under keep-alive load -- it re-enqueues a loop timer each time. Reset at
-    # most ~20x/second; this coarsens the idle timeout by at most ~50ms, which is
-    # immaterial for a multi-second idle timeout but cuts the per-request timer
-    # churn dramatically under load.
+    # Retain the existing 50ms debounce for body and between-stream reads.
     my $now = Time::HiRes::time();
     return if defined $self->{_idle_reset_at} && ($now - $self->{_idle_reset_at}) < 0.05;
     $self->{_idle_reset_at} = $now;
-
-    $self->{idle_timer}->reset;
-    $self->{idle_timer}->start unless $self->{idle_timer}->is_running;
+    $self->_set_idle_deadline($now + $self->{timeout});
 }
 
-# HTTP/1.x request cycle: no idle expiry while a request is handled -- the
-# handler may take as long as it needs -- and a full timeout for the next
-# request once the response is done.
 sub _pause_idle_timer {
     my ($self) = @_;
     return unless $self->{idle_timer};
-    $self->{idle_timer}->stop if $self->{idle_timer}->is_running;
+    $self->{_idle_deadline} = undef;
+    if ($self->{_idle_eager} && defined $self->{_idle_wakeup}) {
+        $self->{idle_timer}->stop;
+        $self->{_idle_wakeup} = undef;
+    }
 }
 
 sub _restart_idle_timer {
     my ($self) = @_;
     return unless $self->{idle_timer};
     $self->{_idle_reset_at} = undef;
-    $self->{idle_timer}->stop if $self->{idle_timer}->is_running;
-    $self->{idle_timer}->start;
+    $self->_set_idle_deadline(Time::HiRes::time() + $self->{timeout});
+}
+
+sub _set_idle_deadline {
+    my ($self, $due) = @_;
+    $self->{_idle_deadline} = $due;
+    # Re-arm if the alarm fired while paused or the clock moved back.
+    return if defined $self->{_idle_wakeup} && $self->{_idle_wakeup} <= $due;
+    $self->{_idle_wakeup} = $due;
+    my $timer = $self->{idle_timer};
+    $timer->stop if $timer->is_running;
+    $timer->configure(delay => $self->{timeout});
+    $timer->start;
 }
 
 # HTTP/1.x request body: while the application waits for body bytes the client
@@ -731,6 +748,7 @@ sub _stop_idle_timer {
         $self->{server}->remove_child($self->{idle_timer});
     }
     $self->{idle_timer} = undef;
+    delete @$self{qw(_idle_deadline _idle_wakeup _idle_reset_at _idle_eager)};
 }
 
 # =============================================================================

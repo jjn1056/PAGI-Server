@@ -1751,15 +1751,15 @@ kept-alive connection then idles out waiting for the next one.
 
 B<Default:> 60
 
-B<Performance note:> Each connection with a non-zero timeout creates a timer
-that is reset on every read event. For maximum throughput in high-performance
-scenarios, set C<timeout =E<gt> 0> to disable the idle timer entirely. This
-eliminates timer management overhead but means idle connections will never
-be automatically closed.
+B<Performance note:> Each connection with a non-zero timeout reuses one
+idle timer. When a deadline moves later the existing wakeup checks the
+new deadline and reschedules only if needed. C<timeout =E<gt> 0> disables
+the idle timer, including the deadline for incomplete HTTP/1.x request
+heads. This can allow slow clients to hold connections indefinitely.
 
 B<Example:>
 
-    # Disable idle timeout for maximum performance
+    # Disable the idle timeout only in a controlled environment
     my $server = PAGI::Server->new(
         app     => $app,
         timeout => 0,
@@ -1774,8 +1774,8 @@ B<Example:>
 B<CLI:> C<--timeout 0> or C<--timeout 30>
 
 B<Note:> This differs from C<request_timeout> (stall timeout during active
-request processing). The C<timeout> applies between requests; the
-C<request_timeout> applies during a request. For WebSocket and SSE, use
+request processing). C<timeout> also runs during HTTP/1.x
+body waits as described above. For WebSocket and SSE, use
 C<ws_idle_timeout> and C<sse_idle_timeout> respectively.
 
 =item lifespan_startup_timeout => $seconds
