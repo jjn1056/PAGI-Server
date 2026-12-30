@@ -159,7 +159,8 @@ sub recording_app {
 # The server's unmasked Close frame carrying 1012.
 my $CLOSE_1012 = "\x88\x02" . pack('n', 1012);
 
-subtest 'an open WebSocket stream is closed with 1012 at shutdown' => sub {
+sub check_shutdown {
+    my ($half_closed) = @_;
     my %obs;
     my ($conn, $stream, $sock, $server) = create_h2_connection(
         app => recording_app(\%obs), shutdown_timeout => 3);
@@ -169,6 +170,15 @@ subtest 'an open WebSocket stream is closed with 1012 at shutdown' => sub {
     pump($client, $sock, 2, sub { $obs{accepted} });
     ok($obs{accepted}, 'the app accepted the WebSocket');
 
+    if ($half_closed) {
+        # END_STREAM without a WebSocket Close ends the scope, but the
+        # server still has its half of the stream for the shutdown Close.
+        $client->submit_data($sid, '', 1);
+        $sock->syswrite($client->mem_send);
+        pump($client, $sock, 1, sub { $obs{reason} });
+        is($obs{reason}, 'client_closed', 'scope ended before shutdown');
+    }
+
     my $started = Time::HiRes::time();
     my $done = $server->shutdown;
     pump($client, $sock, 6, sub { $done->is_ready });
@@ -176,12 +186,15 @@ subtest 'an open WebSocket stream is closed with 1012 at shutdown' => sub {
 
     ok(index($BODY, $CLOSE_1012) >= 0, 'the client received a WebSocket Close with 1012');
     ok(first_at('goaway') >= 0, 'and the GOAWAY');
-    is($obs{code},    1012,              'the app event reports 1012');
-    is($obs{reason},  'server_shutdown', 'and reason server_shutdown');
-    is($obs{dreason}, 'server_shutdown', 'disconnect_reason is server_shutdown');
+    my ($code, $reason) = $half_closed ? (1006, 'client_closed') : (1012, 'server_shutdown');
+    is([$obs{code}, $obs{reason}, $obs{dreason}], [$code, $reason, $reason],
+        'the app event and disconnect reason reflect the first ending');
     ok($done->is_ready && $elapsed < 2,
         sprintf('the shutdown did not wait for the client (shutdown_timeout 3s): %.2fs', $elapsed));
     eval { $loop->remove($server) };
-};
+}
+
+subtest 'an open WebSocket stream is closed with 1012 at shutdown' => sub { check_shutdown(0) };
+subtest 'shutdown still sends 1012 after a bare peer END_STREAM' => sub { check_shutdown(1) };
 
 done_testing;

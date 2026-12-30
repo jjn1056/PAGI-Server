@@ -1135,10 +1135,12 @@ sub _h2_on_body {
     return unless $stream;
 
     if ($stream->{is_websocket} && _ws_handshake_accepted($stream->{seq_state})) {
-        # WebSocket: DATA frames contain raw WebSocket frames
+        # After a server error only HTTP/2 is still active. A late Close or
+        # END_STREAM must leave the deadline for any blocked output intact.
+        return if $stream->{ws_disconnect_delivered};
         $self->_h2_process_ws_frames($stream_id, $stream, $data) if length($data);
 
-        if ($eof) {
+        if ($eof && !$stream->{ws_disconnect_delivered}) {
             # A completed closing handshake is a clean end (Www.pod "Meaning
             # per scope"): the peer's Close set ws_peer_closed and queued the
             # server's reciprocal Close + END_STREAM, so _h2_on_close runs on
@@ -1264,10 +1266,8 @@ sub _h2_on_body {
 # HTTP/2 goes through here.
 sub _h2_end_ws_stream {
     my ($self, $stream, %end) = @_;
-    # Dispose this stream's one-shot close deadline on every ws terminal path
-    # (the funnel every server-decided h2 ws end passes through), so it can
-    # neither fire late nor leak. A no-op when none was armed (peer-initiated
-    # close, a stream never in the app-initiated closing phase).
+    # End the handshake wait. If a server error leaves the stream open,
+    # _h2_ws_close reuses this slot until _h2_on_close comes through here.
     $self->_dispose_ws_close_deadline($stream) if $stream->{ws_close_deadline};
     $self->_record_end($stream, %end);
     if ($stream->{connection_state}) {
@@ -2093,10 +2093,8 @@ sub _h2_on_frame_sent {
     # END_STREAM from each side and reserves RST_STREAM for the exception
     # path. RFC 9113 section 8.1 offers the reset for a response the server
     # completed before the request, which a tunnel the application closed by
-    # its own handshake is not. RFC 9113 section 8.5 expects the peer to send
-    # its own END_STREAM once it has received one, so nothing has to abandon
-    # that half. A refused handshake never accepted: it is the ordinary HTTP
-    # response section 8.1 describes, and it resets like any other.
+    # its own handshake is not. The WebSocket close deadline bounds the
+    # wait for the peer's END_STREAM. A refusal is an ordinary HTTP response.
     my $stream = $self->{h2_streams}{$stream_id};
     return if $stream && $stream->{is_websocket}
         && _ws_handshake_accepted($stream->{seq_state});
@@ -3210,6 +3208,9 @@ sub _h2_create_websocket_send {
         if (my $wait = $turn->{waiting}) {
             await $wait;
             return unless $weak_self && $weak_self->_h2_stream_open($stream_id, $ss);
+            # The stream can outlive the scope. A queued Close or keepalive
+            # must not start new timers after a server error.
+            return if $ss->{ws_disconnect_delivered};
         }
         my $paced;
 
@@ -4017,18 +4018,8 @@ sub _h2_ws_close {
     my $ss = $self->{h2_streams}{$stream_id};
     return unless $ss;
 
-    # Idempotency guard: a stream already closing (a Close frame already
-    # queued, ws_eof_pending true) must not queue a second one. Without
-    # this, a burst of several frames that each independently warrant
-    # closure -- e.g. more inbound messages than max_receive_queue allows,
-    # already buffered in the parser before the first violation's `return`
-    # unwinds -- re-enters this sub once per remaining buffered frame (each
-    # later call to _h2_process_ws_frames resumes parsing where the last
-    # one left off) and would otherwise queue one Close frame per frame
-    # instead of the one the wire is supposed to see. The ending below still
-    # runs on a re-entry: recording, marking and enqueueing are each
-    # first-wins, so a repeat is a no-op, and the first frame to reach here
-    # after an application's own websocket.close still ends the scope.
+    # An error during an application close still ends the scope, but
+    # the stream only gets one Close frame.
     unless ($ss->{ws_eof_pending}) {
         $self->_h2_stop_ws_keepalive($ss);
 
@@ -4047,18 +4038,21 @@ sub _h2_ws_close {
             if $self->_h2_stream_alive($stream_id);
     }
 
-    # A server-detected protocol violation, queue overflow or abandoned scope
-    # is an abnormal end (Www.pod "Meaning per scope"), so the closes that
-    # come from this server name themselves here, after the frame is queued
-    # and before anything can wake the application. The words going to the
-    # peer double as this stream's disconnect detail unless the caller gives
-    # one of its own. The application's own websocket.close names nothing,
-    # because its clean end is already recorded as the send state 'closed'.
+    # Only a server-initiated Close names a reason. Check for an earlier
+    # disconnect after queueing because shutdown can still send 1012 on
+    # a stream whose peer already sent END_STREAM without a Close.
     return unless defined $a{reason};
+    return if $ss->{ws_disconnect_delivered};
     my $detail = $a{detail}
               // ((defined $a{text} && length $a{text}) ? $a{text} : undef);
     $self->_h2_end_ws_stream($ss, reason => $a{reason}, code => $a{code},
         (defined $detail ? (detail => $detail) : ()));
+
+    # Count time waiting for flow-control credit too. Shutdown has its
+    # own drain deadline. Waking the application above can close the stream.
+    $self->_arm_ws_h2_finish_bound($stream_id, $ss)
+        if $a{reason} ne 'server_shutdown' && !$self->{closed}
+        && $self->_h2_stream_alive($stream_id);
     return;
 }
 
@@ -5376,32 +5370,21 @@ sub _enter_ws_h2_closing_phase {
     die $err;
 }
 
-# Arm the h2 per-stream close-FINISH bound: one finite deadline (ws_close_timeout)
-# governing the wait for THIS stream to actually finish closing after the closing
-# handshake completes, on BOTH initiators (the peer-Close branch reaches here for
-# each). Reuses the deadline machinery's on_deadline seam and the same per-stream
-# ws_close_deadline slot the terminal path (_h2_end_ws_stream) disposes, so a
-# clean full stream closure disarms it automatically. On expiry the stream never
-# finished (a client that answered its Close but withheld its END_STREAM): RST it
-# and end the scope abnormally with close_incomplete, which preserves the peer's
-# close code/reason (WS-CLOSE-TRUTH-5) -- NOT close_timeout (the peer answered).
-# Per-stream: a sibling ws stream on the same connection is untouched. The h2 twin
-# of _arm_ws_h1_finish_bound.
+# Wait for the HTTP/2 stream to finish after a closing handshake or a
+# server error. Full stream closure or connection teardown disarms the timer.
 sub _arm_ws_h2_finish_bound {
     my ($self, $stream_id, $ss) = @_;
-
-    # Nothing to bound once the stream has already fully closed (the clean path's
-    # _h2_on_close disposes anything armed anyway); and one bound per stream --
-    # the app-initiated close deadline was disposed on the peer's Close before
-    # this runs, guard against a double arm regardless.
     return if $ss->{h2_closed} || $ss->{ws_close_deadline};
 
     $ss->{ws_close_deadline} = $self->_arm_ws_close_deadline($ss, sub {
         my ($conn, $scope) = @_;
-        # The bound elapsed with the stream still not closed. One structured warn
-        # line (per stream) marks the new abnormal-close population for an SRE
-        # dashboard, mirroring the close_timeout sibling; warn stays silent at the
-        # default/quiet threshold.
+        # A server error already ended the scope. Only release the stream.
+        if ($scope->{ws_disconnect_delivered}) {
+            $conn->_h2_reset_stream($stream_id, _h2_rst_cancel_code());
+            return;
+        }
+
+        # The peer answered the Close but never finished the stream.
         $conn->_log(warn => "HTTP/2 WebSocket stream $stream_id close-finish bound "
             . "expired (close_incomplete, $conn->{ws_close_timeout}s) - resetting the "
             . "stream, ending scope abnormally (close_code preserves the peer's)")

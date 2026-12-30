@@ -1995,6 +1995,13 @@ its C<websocket.disconnect> -- only when the transport then closes (HTTP/1.1)
 or the client ends its stream (HTTP/2). A peer that never lets that happen is
 ended C<close_incomplete> at this bound, with its own close code.
 
+On HTTP/2, a C<server_error>, C<protocol_error> or C<queue_overflow> ends
+the WebSocket scope immediately. The server gives the stream this many
+seconds to finish, starting when it queues the Close. Time spent waiting
+for flow-control credit counts. If the stream is still open, the server
+resets only that stream with C<CANCEL>. The application keeps its original
+disconnect reason.
+
 B<Default:> 10
 
 This bound is B<finite and positive>. Unlike C<ws_idle_timeout> and

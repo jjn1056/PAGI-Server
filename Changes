@@ -35,6 +35,9 @@ Unreleased
   - Breaking change. on_high_water and on_drain return registrations.
     Make separate calls on the transport instead of chaining them.
 
+  - After a WebSocket error, reset an HTTP/2 stream that stays open
+    past ws_close_timeout, even if the peer blocks the Close frame.
+    Other streams and the original disconnect reason are unaffected.
   - WebSocket sends on HTTP/1.1 and HTTP/2 encode text once and preserve
     binary octets regardless of Perl's UTF-8 flag. Surrogates and values
     above U+10FFFF fail the send Future. Upgrade PAGI-Tools alongside
