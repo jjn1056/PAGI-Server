@@ -3578,7 +3578,11 @@ async sub listen {
         return $self->_listen_multiworker;
     }
 
-    return await $self->_listen_singleworker;
+    # A failed listen will never run shutdown. The lifespan task may
+    # still be awaiting startup work or its next receive after a bind error.
+    my $listen = $self->_listen_singleworker;
+    $listen->on_fail(sub { $self->_cancel_lifespan_app });
+    return await $listen;
 }
 
 # Single-worker mode - uses IO::Async normally
@@ -3782,6 +3786,7 @@ async sub _listen_singleworker {
         my $shutdown_triggered = 0;
         my $shutdown_handler = sub {
             my ($signal) = @_;
+            my $self = $weak_self or return;
             return if $shutdown_triggered;
             $shutdown_triggered = 1;
             # Say so. A graceful stop that prints nothing is indistinguishable
@@ -3803,8 +3808,6 @@ async sub _listen_singleworker {
         $self->loop->watch_signal(INT  => sub { $shutdown_handler->('INT')  });
 
         # HUP in single-worker mode just warns (graceful restart requires multi-worker)
-        my $weak_self = $self;
-        weaken($weak_self);
         $self->loop->watch_signal(HUP => sub {
             $weak_self->_log(warn => "Received HUP signal (graceful restart only works in multi-worker mode)")
                 if $weak_self;
@@ -5109,9 +5112,8 @@ async sub _run_lifespan_startup {
         $f->done(shift @send_queue);
     }
 
-    # Store lifespan handlers for shutdown
-    $self->{lifespan_receive} = $receive;
-    $self->{lifespan_send} = $send;
+    # Shutdown only needs the queue and pending receive. Storing the send
+    # closure here would keep the server alive through its own callback.
     $self->{lifespan_send_queue} = \@send_queue;
     $self->{lifespan_receive_pending} = \$receive_pending;
 
@@ -5208,6 +5210,12 @@ async sub _run_lifespan_startup {
     return $result;
 }
 
+sub _cancel_lifespan_app {
+    my ($self) = @_;
+    my $app = $self->{lifespan_app_future};
+    $app->cancel if $app && !$app->is_ready;
+}
+
 async sub _run_lifespan_shutdown {
     my ($self) = @_;
 
@@ -5237,8 +5245,9 @@ async sub _run_lifespan_shutdown {
 
     my $result = await Future->wait_any($self->{shutdown_pending}, $timeout_f);
 
-    # If timeout won, return failure
-    if ($timeout_f->is_ready && !$self->{shutdown_pending}->is_ready) {
+    # wait_any cancels the loser, so both futures are ready either way.
+    if ($timeout_f->is_done) {
+        $self->_cancel_lifespan_app;
         return { success => 0, message => "Lifespan shutdown timed out after ${timeout}s" };
     }
 
