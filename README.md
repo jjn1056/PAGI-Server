@@ -252,8 +252,19 @@ RELEASE_TESTING=1 prove -lr t
 
 These tests can take longer and exercise subprocesses and heavier local loads.
 Dependency and platform skips still apply: the connection stress test needs
-`hey`. No test needs PAGI-Tools; its behavior on a real server is tested in
-PAGI-Tools.
+`hey`. The suites under `t/` run independently of PAGI-Tools.
+
+### Cross-repository stream lifetime checks
+
+The separate loopback test under `xt/` uses PAGI Core from `main` and
+PAGI-Tools from `feature/rebuild-headers-and-streams`. That Tools branch
+provides the SSE and WebSocket endpoint classes used by the test.
+With the dependencies of all three projects installed, run the following
+from the PAGI-Server root on Unix. Adjust the sibling checkout paths as needed.
+
+```sh
+prove -I../PAGI/lib -I../PAGI-Tools-rebuild/lib -lv xt/tools-send-lifetime.t
+```
 
 ## License
 
