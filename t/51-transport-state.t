@@ -240,4 +240,58 @@ subtest 'a callback error goes to the injected log at error' => sub {
     is(\@warnings, [], 'nothing went to warn');
 };
 
+subtest 'retirement preserves removal and ignores late registrations' => sub {
+    my $t = mk_ts(buf => 70000);
+    my $calls = 0;
+    my $reg = $t->on_drain(sub { ++$calls });
+    $t->_check_watermarks;
+    is scalar(@drain_fires), 1, 'drain already armed';
+    $t->_retire_callbacks;
+    $t->_retire_callbacks;
+    $reg->remove;
+    my $weak;
+    {
+        my $capture = {};
+        weaken($weak = $capture);
+        $t->on_high_water(sub { $capture->{high} = ++$calls });
+        $t->on_drain(sub { $capture->{low} = ++$calls });
+    }
+    ok !defined($weak), 'retired handle retains no late registrations';
+    _drain();
+    is $calls, 0, 'no callbacks during retirement or later drain';
+};
+
+subtest 'an armed drain owns callbacks only until delivery or cancellation' => sub {
+    for my $deliver (0, 1) {
+        my ($weak, $calls);
+        $calls = 0;
+        {
+            my $t = mk_ts(buf => 70000);
+            weaken($weak = $t);
+            $t->on_drain(sub { ++$calls if $t->buffered_amount == 0 });
+            $t->_check_watermarks;
+            $t->_retire_callbacks;
+        }
+        is $calls, 0, 'retirement itself is silent';
+        if ($deliver) { _drain() }
+        else { @drain_fires = () }
+        is $calls, $deliver, 'only a real drain delivers';
+        ok !defined($weak), 'transport released after delivery or cancellation';
+    }
+};
+
+subtest 'retiring inside a callback stops delivery and releases the handle' => sub {
+    my $t = mk_ts();
+    my $calls = 0;
+    $t->on_high_water(sub { ++$calls; $t->_retire_callbacks });
+    $t->on_high_water(sub { ++$calls });
+    $t->on_drain(sub { $t->buffered_amount });
+    $buf = 70000;
+    $t->_check_watermarks;
+    is $calls, 1, 'only the callback already running was delivered';
+    is scalar(@drain_fires), 0, 'no drain armed after retirement';
+    weaken($t);
+    ok !defined($t), 'callbacks no longer own transport';
+};
+
 done_testing;

@@ -5,7 +5,6 @@ use warnings;
 
 our $VERSION = '0.003000';
 
-use Scalar::Util qw(weaken);
 use PAGI::Server::_Registration ();
 
 =head1 NAME
@@ -165,6 +164,10 @@ sub low_water_mark {
 C<on_high_water> and C<on_drain> each return a registration. Ignore
 both return values for a source that lasts for the whole stream. If you
 switch feeds, remove both callbacks before releasing the old feed.
+The server detaches both sets of callbacks when it retires the transport.
+An already armed drain can still deliver its final low-water crossing.
+Dropping a pending drain on disconnect releases its listeners silently.
+Registrations made on a retired handle are inert.
 
     my $high  = $transport->on_high_water(sub { $feed->pause });
     my $drain = $transport->on_drain(sub { $feed->resume });
@@ -196,6 +199,7 @@ sub on_high_water {
         $self->{_high_water_callbacks}, ++$self->{_serial}, $cb,
     );
 
+    return $registration unless $self->{_high_water_callbacks};
     if ($self->{_above_high}) {
         # Already in the high state: this late registrant fires now.
         $self->_invoke($cb);
@@ -244,9 +248,21 @@ below the low mark. Edge-triggered and idempotent while above.
 
 =cut
 
+# A callback can capture the scope that owns this handle. Detach both
+# registries before releasing captures, including during reentrant teardown.
+sub _retire_callbacks {
+    my ($self) = @_;
+    my ($high, $drain) = delete @$self{qw(_high_water_callbacks _drain_callbacks)};
+    # _fire may still have a reference to the registry being delivered.
+    %$high = () if $high;
+    # An outstanding drain owns its registry until delivery or cancellation.
+    %$drain = () if $drain && !$self->{_above_high};
+}
+
 sub _check_watermarks {
     my ($self) = @_;
 
+    return unless $self->{_high_water_callbacks};
     return if $self->{_above_high};     # already armed; waiting for drain
 
     my $high = $self->high_water_mark;
@@ -258,12 +274,13 @@ sub _check_watermarks {
 
     # Arm drain detection through the source: when the buffer falls below the
     # low mark, fire on_drain and re-arm the cycle.
+    my $drain = $self->{_drain_callbacks} or return;
     my $arm = $self->{_arm_drain} or return;
-    weaken(my $weak = $self);
+    # The response can finish before its bytes drain. Keep the listeners
+    # with this one-shot notification, which the source drops on teardown.
     $arm->(sub {
-        return unless $weak;
-        $weak->{_above_high} = 0;
-        $weak->_fire($weak->{_drain_callbacks});
+        $self->{_above_high} = 0;
+        $self->_fire($drain);
     });
 
     return;

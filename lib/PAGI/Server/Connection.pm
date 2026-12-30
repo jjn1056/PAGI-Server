@@ -1198,7 +1198,7 @@ sub _h2_on_body {
             # closures hold $stream strongly), or the stream state leaks for the
             # life of the process once h2_streams drops its external ref.
             $stream->{transport_drain_fires} = [];
-            delete $stream->{transport_state};
+            if (my $ts = delete $stream->{transport_state}) { $ts->_retire_callbacks }
             # This stream is going away here too -- stop its keepalive (and,
             # for SSE, idle) timers before dropping the hash entry, the same
             # as _h2_on_close does. Those timers are add_child'ed to the
@@ -1633,7 +1633,7 @@ sub _h2_on_close {
     # Also break the $stream <-> transport_state cycle so the stream state can be
     # collected once the deferred delete below drops h2_streams' external ref.
     $stream->{transport_drain_fires} = [];
-    delete $stream->{transport_state};
+    if (my $ts = delete $stream->{transport_state}) { $ts->_retire_callbacks }
 
     # Clean up after a delay (let any pending futures resolve)
     weaken(my $weak_self = $self);
@@ -1663,8 +1663,10 @@ sub _h2_on_close {
 sub _h2_dispatch_stream {
     my ($self, $stream_id) = @_;
 
+    # Close may have run since dispatch was queued. Its cleanup is already
+    # complete even though the stream entry awaits deferred removal.
     my $stream_state = $self->{h2_streams}{$stream_id};
-    return unless $stream_state;
+    return unless $stream_state && !$stream_state->{h2_closed};
 
     my ($scope, $receive, $send);
 
@@ -5742,7 +5744,7 @@ async sub _handle_request {
             $self->{current_request} = undef;
             $self->{request_future} = undef;
             $self->{current_connection_state} = undef;  # Clear for next request
-            $self->{current_transport_state}  = undef;  # New request gets a fresh handle
+            if (my $ts = delete $self->{current_transport_state}) { $ts->_retire_callbacks }
 
             # Whatever the application left unread of the request body is this
             # connection's to discard before it parses anything else.
@@ -6819,6 +6821,8 @@ sub _close {
     $self->{closed} = 1;
     $self->{_queued_bytes} = 0;   # bytes still queued are never written
 
+    if (my $ts = delete $self->{current_transport_state}) { $ts->_retire_callbacks }
+
     # Cancel pending drain waiters early (before other cleanup)
     $self->_cancel_drain_waiters('connection closing');
 
@@ -6849,7 +6853,7 @@ sub _close {
             # away, not draining. Also break the $stream <-> transport_state cycle
             # so the stream state is freed when h2_streams is deleted below.
             $stream->{transport_drain_fires} = [];
-            delete $stream->{transport_state};
+            if (my $ts = delete $stream->{transport_state}) { $ts->_retire_callbacks }
         }
         delete $self->{h2_streams};
     }
@@ -7425,7 +7429,7 @@ sub _reset_after_sse_stream {
     $self->{current_request}          = undef;
     $self->{request_future}           = undef;
     $self->{current_connection_state} = undef;
-    $self->{current_transport_state}  = undef;
+    if (my $ts = delete $self->{current_transport_state}) { $ts->_retire_callbacks }
 
     # The finished stream's receive bookkeeping never belongs to the next
     # request. The application has returned, so nothing is awaiting these.
