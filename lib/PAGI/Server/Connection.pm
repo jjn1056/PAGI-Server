@@ -144,16 +144,23 @@ my %H1_CONNECTION_SPECIFIC_HEADER = map { $_ => 1 } qw(transfer-encoding connect
 sub _h1_strip_connection_headers {
     my $self = shift;
     my ($headers) = @_;
+    # Response starts also need these flags. Detect them during the
+    # filtering pass; callers handling trailers only need the list.
+    my ($length, $date, $upgrade) = (0, 0, 0);
     my @kept;
     for my $h (@$headers) {
-        my ($name, $value) = @$h;
-        if ($H1_CONNECTION_SPECIFIC_HEADER{lc $name}) {
+        my $name = $h->[0];
+        my $lc = lc $name;
+        if ($H1_CONNECTION_SPECIFIC_HEADER{$lc}) {
             $self->_log(warn => "PAGI: connection-specific header '$name' stripped from HTTP/1.1 response");
             next;
         }
+        $length  = 1 if $lc eq 'content-length';
+        $date    = 1 if $lc eq 'date';
+        $upgrade = 1 if $lc eq 'upgrade';
         push @kept, $h;
     }
-    return \@kept;
+    return wantarray ? (\@kept, $length, $date, $upgrade) : \@kept;
 }
 
 # SSE client-signal check (PAGI Www.pod "SSE Connection Detection"): the
@@ -583,15 +590,10 @@ sub start {
     );
 }
 
-# Arm the idle timeout. Called once at connection setup (before any request
-# has completed on this connection) and again whenever a long-lived mode
-# that removed the timer (SSE) hands the connection back to ordinary
-# keep-alive request handling, or a plain request completes and the
-# connection stays open awaiting the next one. The same timer instance
-# serves both cases (it is only reset, never re-created, by ordinary reads);
-# on_expire decides its reason token at fire time from _served_a_request,
-# per the spec's split between idle_timeout (nothing has arrived yet) and
-# keepalive_timeout (a request already completed on this connection).
+# The idle deadline is authoritative. A queued alarm is only a wakeup:
+# it can be earlier than the current deadline, or fire during a pause.
+# Keep it queued across short requests to avoid removing and reinserting
+# a timer on every turn. SSE and WebSocket transitions still remove it.
 sub _start_idle_timer {
     my ($self) = @_;
 
@@ -599,13 +601,30 @@ sub _start_idle_timer {
     return unless $self->{timeout} && $self->{timeout} > 0 && $self->{server};
 
     weaken(my $weak_self = $self);
-
+    my $deadline = Time::HiRes::time() + $self->{timeout};
+    $self->{_idle_deadline} = $self->{_idle_wakeup} = $deadline;
+    # EV dispatches same-turn callbacks in a different order if we leave
+    # the countdown queued during a handler (pipelined on_complete).
+    my $loop = $self->{server}->loop;
+    $self->{_idle_eager} = $loop && $loop->isa('IO::Async::Loop::EV');
     my $timer = IO::Async::Timer::Countdown->new(
         delay => $self->{timeout},
         on_expire => sub {
-            return unless $weak_self;
-            return if $weak_self->{closed};
-            # Close idle connection
+            my ($alarm) = @_;
+            return unless $weak_self && !$weak_self->{closed};
+            return unless $weak_self->{idle_timer} && $weak_self->{idle_timer} == $alarm;
+
+            $weak_self->{_idle_wakeup} = undef;
+            my $due = $weak_self->{_idle_deadline};
+            return unless defined $due;  # paused until the client has the turn
+            my $remaining = $due - Time::HiRes::time();
+            if ($remaining > 0) {
+                $weak_self->{_idle_wakeup} = $due;
+                $alarm->configure(delay => $remaining);
+                $alarm->start;
+                return;
+            }
+
             my $reason = $weak_self->{_served_a_request} ? 'keepalive_timeout' : 'idle_timeout';
             $weak_self->_handle_disconnect_and_close($reason,
                 detail => "no traffic for $weak_self->{timeout}s");
@@ -618,37 +637,42 @@ sub _start_idle_timer {
 
 sub _reset_idle_timer {
     my ($self) = @_;
-
     return unless $self->{idle_timer};
 
-    # Debounce: rescheduling the IO::Async countdown on every read is costly
-    # under keep-alive load -- it re-enqueues a loop timer each time. Reset at
-    # most ~20x/second; this coarsens the idle timeout by at most ~50ms, which is
-    # immaterial for a multi-second idle timeout but cuts the per-request timer
-    # churn dramatically under load.
+    # Retain the existing 50ms debounce for body and between-stream reads.
     my $now = Time::HiRes::time();
     return if defined $self->{_idle_reset_at} && ($now - $self->{_idle_reset_at}) < 0.05;
     $self->{_idle_reset_at} = $now;
-
-    $self->{idle_timer}->reset;
-    $self->{idle_timer}->start unless $self->{idle_timer}->is_running;
+    $self->_set_idle_deadline($now + $self->{timeout});
 }
 
-# HTTP/1.x request cycle: no idle expiry while a request is handled -- the
-# handler may take as long as it needs -- and a full timeout for the next
-# request once the response is done.
 sub _pause_idle_timer {
     my ($self) = @_;
     return unless $self->{idle_timer};
-    $self->{idle_timer}->stop if $self->{idle_timer}->is_running;
+    $self->{_idle_deadline} = undef;
+    if ($self->{_idle_eager} && defined $self->{_idle_wakeup}) {
+        $self->{idle_timer}->stop;
+        $self->{_idle_wakeup} = undef;
+    }
 }
 
 sub _restart_idle_timer {
     my ($self) = @_;
     return unless $self->{idle_timer};
     $self->{_idle_reset_at} = undef;
-    $self->{idle_timer}->stop if $self->{idle_timer}->is_running;
-    $self->{idle_timer}->start;
+    $self->_set_idle_deadline(Time::HiRes::time() + $self->{timeout});
+}
+
+sub _set_idle_deadline {
+    my ($self, $due) = @_;
+    $self->{_idle_deadline} = $due;
+    # Re-arm if the alarm fired while paused or the clock moved back.
+    return if defined $self->{_idle_wakeup} && $self->{_idle_wakeup} <= $due;
+    $self->{_idle_wakeup} = $due;
+    my $timer = $self->{idle_timer};
+    $timer->stop if $timer->is_running;
+    $timer->configure(delay => $self->{timeout});
+    $timer->start;
 }
 
 # HTTP/1.x request body: while the application waits for body bytes the client
@@ -731,6 +755,7 @@ sub _stop_idle_timer {
         $self->{server}->remove_child($self->{idle_timer});
     }
     $self->{idle_timer} = undef;
+    delete @$self{qw(_idle_deadline _idle_wakeup _idle_reset_at _idle_eager)};
 }
 
 # =============================================================================
@@ -4628,19 +4653,13 @@ sub _get_write_buffer_size {
 # transport_drain_fires: the connection going away is not a drain.
 sub _h1_transport_state {
     my ($self) = @_;
-    weaken(my $w = $self);
-    return PAGI::Server::TransportState->new(
-        measure   => sub { $w ? $w->_buffered_amount : 0 },
-        high      => sub { $w ? $w->{write_high_watermark} : undef },
-        low       => sub { $w ? $w->{write_low_watermark}  : undef },
-        arm_drain => sub {
-            my $fire = shift;
-            return unless $w;
-            push @{$w->{_drain_fires}}, $fire;
-            $w->_setup_drain_detection;
-        },
-        log       => $self->_transport_log_sink,
-    );
+    return PAGI::Server::TransportState->_new_h1($self);
+}
+
+sub _arm_h1_drain {
+    my ($self, $fire) = @_;
+    push @{$self->{_drain_fires}}, $fire;
+    $self->_setup_drain_detection;
 }
 
 # What buffered_amount reports for an HTTP/2 stream: its queued bytes and the
@@ -6141,24 +6160,11 @@ async sub _send_http_event {
         $state->{expects_trailers} = $event->{trailers} // 0;
 
         my $status = $event->{status} // 200;
-        my $headers = $event->{headers} // [];
-        # PAGI spec — HTTP/1.1 owns Transfer-Encoding and Connection;
-        # strip any app-supplied values before they reach the wire.
-        $headers = $weak_self->_h1_strip_connection_headers($headers);
+        my ($final_headers, $has_content_length, $has_date, $has_upgrade) =
+            $weak_self->_h1_strip_connection_headers($event->{headers} // []);
 
-        # Check if we need chunked encoding (no Content-Length)
-        my $has_content_length = 0;
-        for my $h (@$headers) {
-            if (lc($h->[0]) eq 'content-length') {
-                $has_content_length = 1;
-                last;
-            }
-        }
-
-        # Add Date header, but only if the app didn't already supply one.
-        my @final_headers = @$headers;
-        unless (grep { lc($_->[0]) eq 'date' } @final_headers) {
-            push @final_headers, ['date', $weak_self->{protocol}->format_date];
+        unless ($has_date) {
+            push @$final_headers, ['date', $weak_self->{protocol}->format_date];
         }
 
         # PAGI spec Upgrade companion rule: over HTTP/1.1, a response
@@ -6167,8 +6173,8 @@ async sub _send_http_event {
         # Connection tokens -- RFC 9110 requires the pair from any
         # Upgrade sender, and the app's own Connection header was
         # stripped above. HTTP/1.0 has no upgrade mechanism.
-        if (!$state->{is_http10} && grep { lc($_->[0]) eq 'upgrade' } @final_headers) {
-            push @final_headers, ['connection', 'upgrade'];
+        if (!$state->{is_http10} && $has_upgrade) {
+            push @$final_headers, ['connection', 'upgrade'];
         }
 
         # A HEAD response, and a 204 or 304 one, ends at its header section
@@ -6183,11 +6189,11 @@ async sub _send_http_event {
             if ($state->{is_http10}) {
                 if (!$has_content_length) {
                     # No Content-Length means we can't do keep-alive
-                    push @final_headers, ['connection', 'close'];
+                    push @$final_headers, ['connection', 'close'];
                 } elsif ($state->{client_wants_keepalive} && !$state->{is_refusal}) {
                     # HTTP/1.0 client requested keep-alive and we can honor it
                     # Must explicitly acknowledge with Connection: keep-alive
-                    push @final_headers, ['connection', 'keep-alive'];
+                    push @$final_headers, ['connection', 'keep-alive'];
                 }
             }
         } else {
@@ -6200,14 +6206,14 @@ async sub _send_http_event {
         # not reuse the socket. Appended rather than replacing, because a
         # refusal that answers with 426 Upgrade Required already carries
         # the server-supplied 'upgrade' token above and needs both.
-        if ($state->{is_refusal} && !grep { lc($_->[0]) eq 'connection' && lc($_->[1]) eq 'close' } @final_headers) {
-            push @final_headers, ['connection', 'close'];
+        if ($state->{is_refusal} && !grep { lc($_->[0]) eq 'connection' && lc($_->[1]) eq 'close' } @$final_headers) {
+            push @$final_headers, ['connection', 'close'];
         }
 
         # App fields were checked before sequence advancement; additions
         # above are server-generated Date and framing/connection fields.
         my $response = $weak_self->{protocol}->_encode_response_start(
-            $status, \@final_headers, $state->{chunked}, $state->{http_version}
+            $status, $final_headers, $state->{chunked}, $state->{http_version}
         );
 
         # Buffer the headers instead of writing them now; they are flushed

@@ -99,11 +99,19 @@ sub new {
         # Backpressure callbacks + hysteresis state. _above_high is true once
         # the buffer has crossed the high mark and not yet drained below the low
         # mark, so on_high_water is edge-triggered (fires once per cycle).
-        _high_water_callbacks => {},
-        _drain_callbacks      => {},
         _above_high           => 0,
     }, $class;
 
+    return $self;
+}
+
+# An HTTP/1 handle has a single source for all five operations. Retain
+# it weakly instead of constructing five closures per request. HTTP/2
+# streams and custom transports retain the callback-based constructor.
+sub _new_h1 {
+    my ($class, $connection) = @_;
+    my $self = bless { _h1 => $connection, _above_high => 0 }, $class;
+    weaken($self->{_h1});
     return $self;
 }
 
@@ -124,6 +132,7 @@ nor a successful send tells you what the client received.
 
 sub buffered_amount {
     my $self = shift;
+    return $self->{_h1}->_buffered_amount if $self->{_h1};
     my $measure = $self->{_measure};
     return 0 unless $measure;
     return $measure->() // 0;
@@ -141,6 +150,7 @@ fail with C<pagi.disconnected> if the scope ends abnormally.
 
 sub high_water_mark {
     my $self = shift;
+    return $self->{_h1}{write_high_watermark} if $self->{_h1};
     my $high = $self->{_high};
     return ref $high eq 'CODE' ? $high->() : $high;
 }
@@ -156,6 +166,7 @@ server releases backpressure (the drain point), or C<undef> if unavailable.
 
 sub low_water_mark {
     my $self = shift;
+    return $self->{_h1}{write_low_watermark} if $self->{_h1};
     my $low = $self->{_low};
     return ref $low eq 'CODE' ? $low->() : $low;
 }
@@ -193,7 +204,7 @@ registration order with no arguments. See L</Callback registrations>.
 sub on_high_water {
     my ($self, $cb) = @_;
     my $registration = PAGI::Server::_Registration->new(
-        $self->{_high_water_callbacks}, ++$self->{_serial}, $cb,
+        $self->{_high_water_callbacks} //= {}, ++$self->{_serial}, $cb,
     );
 
     if ($self->{_above_high}) {
@@ -229,7 +240,7 @@ cleanup in the handler.
 sub on_drain {
     my ($self, $cb) = @_;
     return PAGI::Server::_Registration->new(
-        $self->{_drain_callbacks}, ++$self->{_serial}, $cb,
+        $self->{_drain_callbacks} //= {}, ++$self->{_serial}, $cb,
     );
 }
 
@@ -258,13 +269,15 @@ sub _check_watermarks {
 
     # Arm drain detection through the source: when the buffer falls below the
     # low mark, fire on_drain and re-arm the cycle.
-    my $arm = $self->{_arm_drain} or return;
+    return unless $self->{_h1} || $self->{_arm_drain};
     weaken(my $weak = $self);
-    $arm->(sub {
+    my $fire = sub {
         return unless $weak;
         $weak->{_above_high} = 0;
         $weak->_fire($weak->{_drain_callbacks});
-    });
+    };
+    if ($self->{_h1}) { $self->{_h1}->_arm_h1_drain($fire) }
+    else { $self->{_arm_drain}->($fire) }
 
     return;
 }
@@ -273,6 +286,7 @@ sub _check_watermarks {
 # so removal during delivery takes effect immediately.
 sub _fire {
     my ($self, $callbacks) = @_;
+    return unless $callbacks;
     for my $id (sort { $a <=> $b } keys %$callbacks) {
         my $cb = $callbacks->{$id} or next;
         $self->_invoke($cb);
@@ -291,6 +305,7 @@ sub _invoke {
 sub _log {
     my ($self, $level, $msg) = @_;
 
+    return $self->{_h1}->_log($level, $msg, 'PAGI::Server::TransportState') if $self->{_h1};
     my $log = $self->{_log};
     return $log->($level, $msg) if $log;
 

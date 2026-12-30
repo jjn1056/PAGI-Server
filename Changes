@@ -2,6 +2,14 @@
 
 Unreleased
 
+  - Opt in to native HTTP response header validation with
+    PAGI_SERVER_XS=1 and the optional PAGI::Server::XS 0.002.
+    Perl remains the default and handles all validation errors.
+
+  - Reuse the pending idle timer across requests. An earlier wakeup
+    checks the current deadline before closing an idle connection.
+    This reduces timer queue work on busy keep-alive connections.
+
   - The runner leaves middleware to the application in every environment.
     Remove --default-middleware, --no-default-middleware and the
     default_middleware constructor option. Add any linting explicitly.
