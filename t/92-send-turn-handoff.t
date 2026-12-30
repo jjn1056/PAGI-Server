@@ -6,6 +6,8 @@ use IO::Async::Stream;
 use Future;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 use PAGI::Server;
 use PAGI::Server::Connection;
@@ -168,12 +170,16 @@ subtest 'a send issued from an earlier send\'s callback goes after the sends que
     stop_server($server);
 };
 
-subtest 'an application callback that dies does not stall the sends behind it' => sub {
+sub check_handoff {
+    my ($failure, $expected) = @_;
+    my $transport;
     my %seen;
     @log = ();
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         die "unsupported\n" unless $scope->{type} eq 'http';
+        $transport = $scope->{'pagi.transport'};
+        $seen{baseline} = $transport->buffered_amount;
         await $send->({ type => 'http.response.start', status => 200, headers => [['content-type', 'text/plain']] });
         # The large send fills the buffer; G then waits for it to drain while
         # holding the turn, and W1-W3 queue behind G. When the buffer drains,
@@ -188,7 +194,7 @@ subtest 'an application callback that dies does not stall the sends behind it' =
         # from ever seeing W1 finish -- the application's own composition,
         # which no server can repair.
         my $all = Future->needs_all($big, $g, @w);
-        $w[0]->on_done(sub { die "callback boom\n" });
+        $w[0]->on_done(sub { die $failure });
         await $all;
         $seen{all_done} = (grep { $_->is_done } @w) == 3 ? 1 : 0;
         await $send->({ type => 'http.response.body', body => '', more => 0 });
@@ -202,8 +208,16 @@ subtest 'an application callback that dies does not stall the sends behind it' =
     like($wire, qr/\r\n0\r\n\r\n\z/, 'the response ended');
     my @errors = grep { ($_->{level} // '') eq 'error' } @log;
     is(scalar @errors, 1, 'the callback\'s error was logged once');
-    like($errors[0]{message} // '', qr/callback boom/, 'with its message');
+    like($errors[0]{message} // '', qr/\Q$expected\E/, 'with its message');
+    is($transport->buffered_amount, $seen{baseline}, 'all queued payload bytes released');
     stop_server($server);
+}
+
+subtest 'an application callback that dies does not stall the sends behind it' => sub {
+    check_handoff("callback boom\n", 'callback boom');
+};
+subtest 'an unprintable exception does not stall the sends behind it' => sub {
+    check_handoff(Local::Broken->new, '[unprintable Local::Broken]');
 };
 
 subtest 'a waiting send the application cancels stops counting at once' => sub {

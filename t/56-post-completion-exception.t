@@ -5,6 +5,8 @@ use IO::Async::Loop;
 use IO::Socket::INET;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 
 use PAGI::Server;
@@ -25,20 +27,21 @@ package Post;
 our ($CS, $COMPLETED, $DISCONNECT_REASON, $DISCONNECT_FIRED);
 package main;
 
+my $failure;
 my $app = async sub {
     my ($scope, $receive, $send) = @_;
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
     my $conn = $scope->{'pagi.connection'};
     $Post::CS = $conn;
-    $conn->on_complete(sub { $Post::COMPLETED = 1 });
+    $conn->on_complete(sub { $Post::COMPLETED++ });
     $conn->on_disconnect(sub { $Post::DISCONNECT_FIRED = 1; $Post::DISCONNECT_REASON = $_[0] });
 
     await $send->({ type => 'http.response.start', status => 200,
                      headers => [['content-type', 'text/plain'], ['content-length', '2']] });
     await $send->({ type => 'http.response.body', body => 'ok', more => 0 });
 
-    die "post-completion boom\n";
+    die $failure;
 };
 
 # Raw-socket helper (lifted from t/http-incomplete-response.t): read from a
@@ -53,21 +56,27 @@ my $read_until_eof = sub {
         my $buf;
         my $n = sysread($sock, $buf, 4096);
         if (defined $n) {
-            last if $n == 0;   # EOF: server closed the connection
+            return $response if $n == 0;   # EOF: server closed the connection
             $response .= $buf;
         }
         $loop->loop_once(0.1);
     }
+    fail('timed out waiting for EOF');
     return $response;
 };
 
-subtest 'app throwing after a complete h1 response: on_complete fires, on_disconnect does not' => sub {
+sub check_completed {
+    ($failure, my $expected) = @_;
+    local ($Post::CS, $Post::COMPLETED, $Post::DISCONNECT_REASON, $Post::DISCONNECT_FIRED);
     my $loop = IO::Async::Loop->new;
 
     my @warnings;
     local $SIG{__WARN__} = sub { push @warnings, $_[0] };
 
-    my $server = PAGI::Server->new(app => $app, host => '127.0.0.1', port => 0, quiet => 1);
+    my $access = '';
+    open my $fh, '>', \$access or die $!;
+    my $server = PAGI::Server->new(app => $app, host => '127.0.0.1', port => 0, quiet => 1,
+        access_log => $fh, access_log_format => '%s %B %X');
     $loop->add($server);
     $server->listen->get;
     my $port = $server->port;
@@ -93,12 +102,13 @@ subtest 'app throwing after a complete h1 response: on_complete fires, on_discon
     ok((scalar grep { /PAGI application error \(after response complete\)/ } @warnings),
         'the post-completion exception is logged with the completion-specific text')
         or diag("warnings: @warnings");
-    ok((scalar grep { /post-completion boom/ } @warnings),
+    ok((scalar grep { /\Q$expected\E/ } @warnings),
         'the logged warning includes the actual exception text')
         or diag("warnings: @warnings");
 
     $loop->loop_once(0.1) for 1..3;
 
+    is($access, "200 2 -\n", 'one access log entry for the delivered response');
     ok($Post::CS, 'app captured a connection_state');
     is($Post::COMPLETED, 1, 'on_complete fired (the response did complete before the throw)');
     is($Post::DISCONNECT_FIRED, undef, 'on_disconnect did NOT fire');
@@ -116,6 +126,13 @@ subtest 'app throwing after a complete h1 response: on_complete fires, on_discon
     close $sock;
     $server->shutdown->get;
     $loop->remove($server);
+}
+
+subtest 'throw after a complete h1 response' => sub {
+    check_completed("post-completion boom\n", 'post-completion boom');
+};
+subtest 'unprintable throw after a complete h1 response' => sub {
+    check_completed(Local::Broken->new, '[unprintable Local::Broken]');
 };
 
 done_testing;

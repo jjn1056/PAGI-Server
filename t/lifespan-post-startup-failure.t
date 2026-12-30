@@ -4,6 +4,8 @@ use Test2::V0;
 use IO::Async::Loop;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 
 # Future::IO is an optional (recommends) dependency; skip when its IO::Async
@@ -79,6 +81,30 @@ subtest 'post-startup lifespan failure is logged at error level' => sub {
         'logged error includes the original failure message'
     );
 
+    $loop->remove($server);
+};
+
+subtest 'a late unprintable error leaves the server running' => sub {
+    my $loop = IO::Async::Loop->new;
+    my $gate = Future->new;
+    my @errors;
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        await $receive->();
+        await $send->({ type => 'lifespan.startup.complete' });
+        await $gate;
+        die Local::Broken->new;
+    };
+    my $server = PAGI::Server->new(
+        app => $app, host => '127.0.0.1', port => 0, quiet => 1, lifespan_startup_timeout => 1,
+        logger => sub { push @errors, $_[0]{message} if $_[0]{level} eq 'error' });
+    $loop->add($server);
+    $server->listen->get;
+    ok($server->is_running, 'startup finished');
+    is(\@errors, []);
+    $gate->done;
+    ok($server->is_running, 'late failure did not reverse startup');
+    is(\@errors, ['Lifespan app failed after startup: [unprintable Local::Broken]']);
     $loop->remove($server);
 };
 

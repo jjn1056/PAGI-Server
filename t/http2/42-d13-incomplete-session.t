@@ -6,6 +6,8 @@ use IO::Async::Stream;
 use Future;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/../lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../../lib";
 use Socket qw(AF_UNIX SOCK_STREAM);
 
@@ -154,7 +156,8 @@ use constant H2_END_STREAM  => 0x1;    # END_STREAM flag
 # live, and returns without websocket.close and without ever receiving
 # websocket.disconnect.
 
-subtest 'h2: an accepted socket abandoned by the app is closed with 1011 and reported server_error' => sub {
+sub abandoned_socket {
+    my ($error) = @_;
     my (%r, @log);
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -169,6 +172,7 @@ subtest 'h2: an accepted socket abandoned by the app is closed with 1011 and rep
         $r{echoed} = $msg->{text};
         await $send->({ type => 'websocket.send', text => "echo: $msg->{text}" });
         $r{returned} = 1;
+        die $error if defined $error;
         return;   # no websocket.close, no websocket.disconnect received (D13)
     };
 
@@ -197,14 +201,13 @@ subtest 'h2: an accepted socket abandoned by the app is closed with 1011 and rep
     exchange_frames($client, $client_sock, 25);
 
     is($r{echoed}, 'hello', 'the session was live: the app received the client frame');
-    ok($r{returned}, 'the app returned without a closing handshake');
+    ok($r{returned}, 'the app left without a closing handshake');
 
     my @frames = ws_frames($data{$wsid} // '');
     my @close  = grep { $_->{opcode} == 8 } @frames;
     is(scalar(@frames), 2, 'the server wrote exactly two frames: the echo and a Close');
     is(scalar(@close), 1, 'exactly one Close frame reached the client');
-    is(unpack('n', substr($close[0]{bytes}, 0, 2)), 1011,
-        'the Close frame carries code 1011, not a bare RST_STREAM')
+    is($close[0]{bytes}, pack('n', 1011), 'the Close contains only code 1011')
         if @close;
     ok(scalar(@data_frames), 'the client saw DATA frames on the websocket stream');
     ok($data_frames[-1]{flags} & H2_END_STREAM,
@@ -222,17 +225,25 @@ subtest 'h2: an accepted socket abandoned by the app is closed with 1011 and rep
     is($r{cs}->is_connected, 0, 'is_connected is false');
     is($r{cs}->response_complete, 0, 'response_complete is false: this was not a clean end');
     is($r{cs}->disconnect_reason, 'server_error', 'disconnect_reason is server_error');
-    is($r{cs}->disconnect_detail, 'accepted socket left without a closing handshake',
+    is($r{cs}->disconnect_detail, defined $error ? '[unprintable Local::Broken]'
+        : 'accepted socket left without a closing handshake',
         'disconnect_detail names the condition, as HTTP/1.1 does');
     is(scalar(@{$r{disc} // []}), 1, 'on_disconnect fired exactly once');
     is($r{disc}[0][0], 'server_error', 'with reason server_error') if $r{disc};
     is($r{complete}, undef, 'on_complete never fired');
 
-    is(errors_in(\@log), ['PAGI application returned after WebSocket accept without ending the scope cleanly (HTTP/2 stream ' . $wsid . ')'],
-        'exactly one error log line, naming the condition');
+    my $expected = defined $error
+        ? "PAGI application error after WebSocket accept (HTTP/2 stream $wsid): [unprintable Local::Broken]"
+        : "PAGI application returned after WebSocket accept without ending the scope cleanly (HTTP/2 stream $wsid)";
+    is(errors_in(\@log), [$expected], 'one diagnostic for this stream');
 
     $stream_io->close_now;
     $loop->remove($server);
+}
+
+subtest 'h2: accepted socket left open on return gets 1011' => sub { abandoned_socket() };
+subtest 'h2: accepted socket left open on exception gets 1011' => sub {
+    abandoned_socket(Local::Broken->new);
 };
 
 # ============================================================

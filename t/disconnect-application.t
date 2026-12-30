@@ -1,5 +1,8 @@
 use strict;
 use warnings;
+use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use Test2::V0;
 use Future;
 use Future::AsyncAwait;
@@ -27,7 +30,9 @@ sub open_request {
     my ($app, $errors, %options) = @_;
     socketpair(my $socket, my $peer, AF_UNIX, SOCK_STREAM, 0) or die $!;
     $_->blocking(0) for $socket, $peer;
-    my $server = PAGI::Server->new(app => $app, quiet => 1, logger => sub {
+    my $warnings = delete $options{warnings};
+    my $server = PAGI::Server->new(app => $app, log_level => 'warn', logger => sub {
+        push @$warnings, $_[0]{message} if $warnings && $_[0]{level} eq 'warn';
         push @$errors, $_[0]{message} if $_[0]{message} =~ /application error/i;
     });
     $loop->add($server);
@@ -51,13 +56,14 @@ for my $case (
     ['during',  'pagi.disconnected', 'app_abort',     'client_closed', 1],
     ['during',  'audit.failed',      'client_closed', 'client_closed', 1],
     ['before',  'pagi.disconnected', 'app_abort',     'app_abort',     0],
+    ['during',  'broken',            'client_closed', 'client_closed', 1],
     ['before',  'die',               'client_closed', 'client_closed', 1],
     ['during',  'return',            'client_closed', 'client_closed', 0],
     ['after',   'audit.failed',      'client_closed', undef,           1],
 ) {
     my ($phase, $category, $detail, $reason, $errors) = @$case;
     subtest join(' ', $phase, $category, $detail, $reason // 'complete') => sub {
-        my (@errors, $state, $parked);
+        my (@errors, @warnings, $state, $parked);
         my $cleanup = Future->new;
         my $app = async sub {
             my ($scope, $receive, $send) = @_;
@@ -69,11 +75,12 @@ for my $case (
             }
             $parked = 1;
             await $cleanup;
+            die Local::Broken->new if $category eq 'broken';
             return if $category eq 'return';
             die "client_closed\n" if $category eq 'die';
             await Future->fail("client_closed\n", $category, $detail, 42);
         };
-        my ($server, $conn, $peer, $log) = open_request($app, \@errors);
+        my ($server, $conn, $peer, $log) = open_request($app, \@errors, warnings => \@warnings);
         syswrite $peer, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         ok pump(sub { $parked }), 'handler running';
         if ($reason) {
@@ -81,9 +88,15 @@ for my $case (
             else { close $peer }
         }
         ok pump(sub { !$state->is_connected }), 'terminal';
+        my $original_detail = $state->disconnect_detail;
         $cleanup->done;
         $loop->loop_once(0.001) for 1 .. 5;
         is $state->disconnect_reason, $reason, 'scope outcome preserved';
+        is $state->disconnect_detail, $original_detail, 'original disconnect detail preserved';
+        my $warn = $category eq 'pagi.disconnected' && $detail eq 'app_abort' && !$errors;
+        is \@warnings, $warn ? ['PAGI http I/O interrupted: app_abort'] : [], 'only matching non-client departures warn';
+        is \@errors, ['PAGI application error after scope end (http): [unprintable Local::Broken]']
+            if $category eq 'broken';
         is scalar @errors, $errors, 'independent application errors reported once' or diag join(" ", @errors);
         my $status = $phase eq 'before' ? '- 0' : '200 2';
         is $$log, "$status " . ($reason // '-') . "\n", 'one record, actual start, bytes and reason';
@@ -163,4 +176,19 @@ for my $case (['protocol_error', "X\r\n", 400], ['body_too_large', "4\r\nabcd\r\
         };
     }
 }
+subtest 'a synchronous throw needs no boolean overload' => sub {
+    my @errors;
+    my ($server, $conn, $peer) = open_request(sub { die Local::SyncBroken->new }, \@errors);
+    syswrite $peer, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    my $wire = '';
+    ok pump(sub {
+        my $n = sysread $peer, my $bytes, 4096;
+        $wire .= $bytes if $n;
+        return defined $n && !$n;
+    }), 'response ended';
+    like $wire, qr{^HTTP/1\.1 500\b};
+    is \@errors, ['PAGI application error: [unprintable Local::SyncBroken]'];
+    $loop->remove($server);
+};
+
 done_testing;

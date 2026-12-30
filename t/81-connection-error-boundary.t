@@ -44,6 +44,8 @@ use IO::Async::Stream;
 use IO::Socket::INET;
 use Future::AsyncAwait;
 use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use lib "$FindBin::Bin/../lib";
 use Socket qw(AF_UNIX SOCK_STREAM);
 
@@ -96,7 +98,7 @@ sub assert_no_warnings {
 # or a later request.
 our $ARMED;
 my $INJECTED  = 'injected: server tail failure';   # as the log and the detail carry it
-my $INJECTED_DIE = "$INJECTED\n";
+our $INJECTED_DIE = "$INJECTED\n";
 
 sub inject_once {
     my ($full_name) = @_;
@@ -129,6 +131,7 @@ inject_once('PAGI::Server::Connection::_h2_create_scope');
 # the application returned without starting a response -- the h1 twin of the
 # above: the server's own code failing while the scope is still open.
 inject_once('PAGI::Server::Connection::_end_scope');
+inject_once('PAGI::Server::Connection::_process_websocket_frames');
 
 # Both transports: the last call of either tail, made once the response has
 # been fully delivered. This is the "after delivery" half of the contract.
@@ -346,10 +349,12 @@ sub h1_exchange {
 # =============================================================================
 # (1) HTTP/2: the tail throws while the scope is still open
 # =============================================================================
-SKIP: {
-    skip "HTTP/2 not available", 1 unless $have_h2;
+for my $failure ($INJECTED_DIE, Local::Broken->new) {
+    local $INJECTED_DIE = $failure;
+    my $detail = ref $failure ? '[unprintable Local::Broken]' : $INJECTED;
 
-    subtest 'HTTP/2: an exception on the dispatch tail ends that connection' => sub {
+    subtest "HTTP/2: a dispatch tail failure ends that connection ($detail)" => sub {
+        plan skip_all => 'HTTP/2 not available' unless $have_h2;
         reset_observations();
         my $server = create_server(http2 => 1);
         my $a = h2_connect($server);
@@ -366,18 +371,18 @@ SKIP: {
 
         is(app_log_errors(), [
             { level => 'error',
-              message => "PAGI connection handler error (HTTP/2 stream 1): $INJECTED" },
+              message => "PAGI connection handler error (HTTP/2 stream 1): $detail" },
         ], 'exactly one error line, naming the connection handler and the stream')
             or diag(log_lines());
 
         my $obs = $seen{'/boom'};
         ok($obs, 'the application ran') or return;
         is($obs->{state}->disconnect_reason, 'server_error', 'the scope ended with server_error');
-        is($obs->{state}->disconnect_detail, 'injected: server tail failure',
+        is($obs->{state}->disconnect_detail, $detail,
             'the exception is the disconnect detail');
         is($obs->{state}->is_connected, 0, 'the connection object reports the connection gone');
         is($obs->{complete}, 0, 'on_complete never fired: nothing was delivered');
-        is($obs->{disconnect}, ['injected: server tail failure'],
+        is($obs->{disconnect}, [$detail],
             'on_disconnect fired once, with the same detail');
 
         # The process is alive and serving: a new connection to the same server
@@ -803,7 +808,8 @@ subtest 'WebSocket: an exception on a suspended application\'s tail ends that co
 # pinned here: an inbound WebSocket frame whose declared payload is over the
 # cap, which Protocol::WebSocket::Frame refuses from inside
 # _process_websocket_frames.
-subtest 'HTTP/1.1: a frame the parser refuses is reported by the read handler itself' => sub {
+sub check_parser_failure {
+    my ($broken) = @_;
     reset_observations();
     my $server = create_server(max_ws_frame_size => 64);
     $server->listen->get;
@@ -822,16 +828,22 @@ subtest 'HTTP/1.1: a frame the parser refuses is reported by the read handler it
     # One masked binary frame declaring 100 payload bytes against a 64-byte
     # cap. The declared length is refused before the mask is even read, so the
     # payload never has to be over the cap on the wire.
+    local $INJECTED_DIE = $broken;
+    $ARMED = sub { $_[0] eq '_process_websocket_frames' } if defined $broken;
     my $frame = chr(0x82) . chr(0x80 | 100) . "\0\0\0\0" . ('x' x 100);
     my (undef, $loop_error) = h1_exchange($sock, $frame, undef,
         sub { scalar @{ app_log_errors() } });
 
     is($loop_error, undef, 'the event loop kept running');
     is(scalar @{ app_log_errors() }, 1, 'exactly one error line') or diag(log_lines());
-    like(app_log_errors()->[0]{message}, qr/^PAGI connection error: Payload is too big\./,
-        'the read handler reports it under its own string, as max_ws_frame_size documents');
-
     my $obs = $seen{'/ws'};
+    if (defined $broken) {
+        is(app_log_errors()->[0]{message}, 'PAGI connection error: [unprintable Local::Broken]');
+        is($obs->{state}->disconnect_detail, '[unprintable Local::Broken]');
+    } else {
+        like(app_log_errors()->[0]{message}, qr/^PAGI connection error: Payload is too big\./,
+            'the read handler reports it under its own string, as max_ws_frame_size documents');
+    }
     is($obs->{state}->disconnect_reason, 'server_error', 'the scope ended with server_error');
     is($obs->{complete}, 0, 'on_complete never fired');
 
@@ -842,7 +854,12 @@ subtest 'HTTP/1.1: a frame the parser refuses is reported by the read handler it
 
     close $_ for $sock, $idle;
     $loop->remove($server);
-    assert_no_warnings('oversized websocket frame');
+    assert_no_warnings('websocket frame parser failure');
+}
+
+subtest 'oversized frame reported by the read handler' => sub { check_parser_failure() };
+subtest 'unprintable parser error contained by the read handler' => sub {
+    check_parser_failure(Local::Broken->new);
 };
 
 alarm 0;

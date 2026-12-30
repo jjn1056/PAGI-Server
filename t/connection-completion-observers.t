@@ -1,5 +1,8 @@
 use strict;
 use warnings;
+use FindBin;
+use lib "$FindBin::Bin/lib";
+use PAGITest::Diagnostic ();
 use Test2::V0;
 use Scalar::Util qw(weaken);
 use IO::Async::Loop;
@@ -150,6 +153,64 @@ subtest 'shutdown synchronous override still delivers all abnormal observers' =>
     is(\@calls, ['disconnect', 'end'], 'shutdown delivers without pumping the loop');
     is([$disconnect->get, $end->get], ['server_shutdown', 'server_shutdown'],
         'shutdown resolves both futures');
+};
+
+subtest 'a failed completion callback leaves active registrations intact' => sub {
+    my $state = state();
+    my (@calls, @warnings, $withdraw);
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    $state->on_complete(sub {
+        push @calls, 'first';
+        $withdraw->remove;
+        die Local::Broken->new;
+    });
+    $withdraw = $state->on_complete(sub { push @calls, 'withdrawn' });
+    $state->on_complete(sub { push @calls, 'survivor' });
+    $state->on_end(sub { push @calls, 'on_end' });
+    my $end = $state->end_future;
+    $end->on_done(sub { push @calls, 'end_future' });
+    $state->_mark_complete;
+    is(\@calls, [], 'deferred');
+    $loop->loop_once(0);
+    is(\@calls, [qw(first survivor on_end end_future)]);
+    ok($end->is_done);
+    is(\@warnings, ["on_complete callback error: [unprintable Local::Broken]\n"]);
+};
+
+subtest 'independent disconnect observers settle in order despite a callback failure' => sub {
+    my $state = state();
+    my (@calls, @warnings);
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    my $first = $state->disconnect_future;
+    my $second = $state->disconnect_future;
+    my $end = $state->end_future;
+    $first->on_done(sub { push @calls, 'first_observer'; die Local::Broken->new });
+    $second->on_done(sub { push @calls, 'second_observer' });
+    $end->on_done(sub { push @calls, 'end_future' });
+    $state->on_disconnect(sub { push @calls, 'on_disconnect' });
+    $state->on_end(sub { push @calls, 'on_end' });
+    $state->_mark_disconnected('client_closed');
+    is(\@calls, [], 'deferred');
+    $loop->loop_once(0);
+    is(\@calls, [qw(first_observer second_observer end_future on_disconnect on_end)]);
+    ok($end->is_done);
+    is(\@warnings, ["disconnect_future callback error: [unprintable Local::Broken]\n"]);
+};
+
+subtest 'late callbacks leave the enclosing exception alone' => sub {
+    my $state = state();
+    $state->_mark_complete;
+    my ($calls, @warnings);
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    for my $throws (0, 1) {
+        my $outer = bless {}, 'Local::Outer';
+        local $@ = $outer;
+        $state->on_complete(sub { ++$calls; die Local::Broken->new if $throws });
+        my $after = $@;
+        is($after, exact_ref($outer));
+        is($calls, 1 + $throws, 'immediate delivery');
+    }
+    is(\@warnings, ["on_complete callback error: [unprintable Local::Broken]\n"]);
 };
 
 $loop->remove($server);

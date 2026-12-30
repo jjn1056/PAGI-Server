@@ -52,7 +52,7 @@ sub serve {
     my $deadline = time + 10;
     while (time < $deadline) {
         my $sock = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 0.5);
-        if ($sock) { close $sock; return $pid }
+        if ($sock && $sock->connected) { close $sock; return $pid }
         sleep 0.1;
     }
     kill 'KILL', $pid;
